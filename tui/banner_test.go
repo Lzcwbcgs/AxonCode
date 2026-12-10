@@ -314,3 +314,85 @@ func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 		t.Errorf("switching via /sessions should restore prior history:\n%s", restored)
 	}
 }
+
+// TestActivityBreathingSpacing 验证发送消息进入思考/流式状态后，
+// 思考状态行上下均留出 1 行呼吸空隙，不再紧贴上方消息或下方输入框细线。
+func TestActivityBreathingSpacing(t *testing.T) {
+	m := buildBannerSampleModel(100, 30)
+	m.chatContent.Open(kindUser, "帮我检查一下登录流程")
+	m.streaming = true
+	m.thinking = true
+	m.status = "thinking"
+	m.refreshViewport()
+
+	mtr := m.metrics()
+	if mtr.activityTopGap != 1 || mtr.activityBotGap != 1 {
+		t.Fatalf("streaming activity should have 1-row top & bottom breathing gaps: top=%d bot=%d",
+			mtr.activityTopGap, mtr.activityBotGap)
+	}
+	lines := strings.Split(ansi.Strip(m.View().Content), "\n")
+	if strings.TrimSpace(lines[mtr.activityY]) != "" {
+		t.Errorf("expected blank breathing line above thinking at Y=%d, got %q", mtr.activityY, lines[mtr.activityY])
+	}
+	if !strings.Contains(lines[mtr.activityY+1], T("footer.thinking")) {
+		t.Errorf("expected thinking line at Y=%d, got %q", mtr.activityY+1, lines[mtr.activityY+1])
+	}
+	if strings.TrimSpace(lines[mtr.activityY+2]) != "" {
+		t.Errorf("expected blank breathing line below thinking at Y=%d, got %q", mtr.activityY+2, lines[mtr.activityY+2])
+	}
+	if !strings.HasPrefix(lines[mtr.inputTopBarY], "────") {
+		t.Errorf("expected top input rule at Y=%d, got %q", mtr.inputTopBarY, lines[mtr.inputTopBarY])
+	}
+}
+
+// TestAutoExpandingInputBox 验证输入框初始为单行 + 上下对称 1 行呼吸留白，
+// 输入多行或超宽软换行时自动增高至上限，清空后自动回落为单行。
+func TestAutoExpandingInputBox(t *testing.T) {
+	m := buildBannerSampleModel(80, 30)
+
+	// 1. 初始空态：单行 + 上下各 1 行对称留白
+	m0 := m.metrics()
+	if m0.inputTextRows != 1 || m0.inputPadRows != 1 {
+		t.Fatalf("initial input should be 1 row + 1 top/bot pad: rows=%d pad=%d", m0.inputTextRows, m0.inputPadRows)
+	}
+	if m0.inputTextY != m0.inputTopBarY+2 {
+		t.Fatalf("inputTextY = %d, want inputTopBarY+2 (%d)", m0.inputTextY, m0.inputTopBarY+2)
+	}
+	if m0.inputBotBarY != m0.inputTextY+2 {
+		t.Fatalf("inputBotBarY = %d, want inputTextY+2 (%d)", m0.inputBotBarY, m0.inputTextY+2)
+	}
+
+	// 2. 通过 Ctrl+J 插入两处换行 → 自动增高到 3 行
+	for i := 0; i < 2; i++ {
+		mm, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: 'j', Mod: tea.ModCtrl}))
+		m = mm.(model)
+	}
+	m1 := m.metrics()
+	if m1.inputTextRows != 3 {
+		t.Fatalf("after 2 newlines inputTextRows = %d, want 3", m1.inputTextRows)
+	}
+	if m1.inputBotBarY-m1.inputTopBarY != 3+1+1+1 {
+		t.Fatalf("expanded box span = %d, want 6", m1.inputBotBarY-m1.inputTopBarY)
+	}
+
+	// 3. 插入超出上限的多行 → 夹在 inputMaxTextRows
+	m.input.SetValue("1\n2\n3\n4\n5\n6\n7\n8\n9")
+	m.syncInputHeight()
+	if got := m.metrics().inputTextRows; got != inputMaxTextRows {
+		t.Fatalf("overflow multiline inputTextRows = %d, want %d", got, inputMaxTextRows)
+	}
+
+	// 4. 超宽单行软折行 → 自动增高
+	m.input.SetValue(strings.Repeat("测试", 60))
+	m.syncInputHeight()
+	if got := m.metrics().inputTextRows; got < 2 {
+		t.Fatalf("wrapped long single line should expand inputTextRows >= 2, got %d", got)
+	}
+
+	// 5. Ctrl+C 清空 → 自动回落 1 行
+	mm, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: 'c', Mod: tea.ModCtrl}))
+	m = mm.(model)
+	if got := m.metrics().inputTextRows; got != 1 {
+		t.Fatalf("cleared input should shrink back to 1 row, got %d", got)
+	}
+}

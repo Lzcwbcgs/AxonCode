@@ -25,28 +25,36 @@ func (m model) wrapView(content string) tea.View {
 // 纵向结构（Claude Code 风格动态流式定位：启动/内容少时输入框紧贴内容下方，随对话增长自然下推并停靠底边）：
 //
 //	[0, bodyH)                       聊天视口可见内容（chatW 列）+ 右侧轻量滚动条（1 列）
-//	activityY                        活动状态行（空闲时兼作 1 行呼吸间距；运行时显示 spinner / 耗时 / 完成摘要）
+//	[activityY, activityY+activityH) 活动状态区（空闲时 1 行呼吸空行；活跃时上下各留 1 行呼吸空隙包夹 spinner/摘要）
 //	[queuedY, queuedY+queuedH)       排队待发送消息（仅 len(queuedInput)>0 时占行）
 //	inputTopBarY                     输入框上细线 ─（高终端时 1 行）
-//	[inputTextY, inputTextY+3)       输入框 textarea（固定 3 行，左 ❯ gutter 2 列）
+//	[inputTextY-pad, inputTextY)     输入框上内部呼吸空行（高终端时 1 行）
+//	[inputTextY, inputTextY+inRows)  输入框 textarea（初始 1 行，随内容自动增高至 6 行，左 ❯ gutter 2 列）
+//	[inputTextY+inRows, +pad)        输入框下内部呼吸空行（高终端时 1 行）
 //	inputBotBarY                     输入框下细线 ─（高终端时 1 行）
 //	[statusBarY, statusBarY+statusH) 状态栏（0 / 1 / 2 行，跟随输入框下方，Ctrl+B 或 /status 显隐）
 //	[statusBarY+statusH, m.height)   未占满时的底部留白（随对话增长自动收缩至 0）
 type frameMetrics struct {
-	chatW        int
-	vpH          int // 聊天视口最大可滚动高度（不含排队区），供 viewport.SetHeight 与 layout() 使用
-	maxBodyH     int // 扣掉排队区后聊天区最大允许高度
-	bodyH        int // 本帧聊天区实际占用行数（内容少时紧贴内容，满屏后等于 maxBodyH）
-	queuedH      int
-	queuedLines  []string
-	showRules    bool
-	activityY    int
-	queuedY      int
-	inputTopBarY int
-	inputTextY   int
-	inputBotBarY int
-	statusBarY   int
-	statusBarH   int
+	chatW          int
+	vpH            int // 聊天视口最大可滚动高度（不含排队区），供 viewport.SetHeight 与 layout() 使用
+	maxBodyH       int // 扣掉排队区后聊天区最大允许高度
+	bodyH          int // 本帧聊天区实际占用行数（内容少时紧贴内容，满屏后等于 maxBodyH）
+	activityLine   string
+	activityTopGap int
+	activityBotGap int
+	activityH      int
+	queuedH        int
+	queuedLines    []string
+	showRules      bool
+	inputPadRows   int
+	inputTextRows  int
+	activityY      int
+	queuedY        int
+	inputTopBarY   int
+	inputTextY     int
+	inputBotBarY   int
+	statusBarY     int
+	statusBarH     int
 }
 
 // statusBarHeight 根据 hideStatusPanel 与终端高度计算底部状态栏行数（0 / 1 / 2）。
@@ -72,15 +80,46 @@ func (m model) metrics() frameMetrics {
 	if showRules {
 		ruleRows = 2 // 上细线 1 + 下细线 1
 	}
-	const activityH = 1
-	chromeH := activityH + ruleRows + inputTextRows + statusH
+	// 输入框上下内部各留 1 行对称呼吸留白（矮终端自动收起，保证正文不被挤没）。
+	inputPadRows := 0
+	if m.height >= 12 {
+		inputPadRows = 1
+	}
+
+	queuedLines := m.queuedDisplayLines(m.width)
+	activityLine := m.statusFooterLine(m.width)
+	activityTopGap, activityBotGap := 0, 0
+	if activityLine != "" && m.height >= 14 {
+		// 发送后思考中/工具运行/完成态：与上方消息留 1 行呼吸空隙，避免紧贴显得拥挤；
+		// 无排队消息时下方也留 1 行空隙与输入框上细线拉开层次。
+		activityTopGap = 1
+		if len(queuedLines) == 0 {
+			activityBotGap = 1
+		}
+	}
+	activityH := activityTopGap + 1 + activityBotGap
+
+	inRows := m.input.Height()
+	if inRows < inputMinTextRows {
+		inRows = inputMinTextRows
+	}
+	if inRows > inputMaxTextRows {
+		inRows = inputMaxTextRows
+	}
+	baseChrome := activityH + ruleRows + inputPadRows*2 + statusH
+	if maxIn := m.height - baseChrome - 1; maxIn < inRows {
+		if maxIn < 1 {
+			maxIn = 1
+		}
+		inRows = maxIn
+	}
+	chromeH := baseChrome + inRows
 
 	vpH := m.height - chromeH
 	if vpH < 1 {
 		vpH = 1
 	}
 
-	queuedLines := m.queuedDisplayLines(m.width)
 	if maxQ := vpH - 1; len(queuedLines) > maxQ {
 		if maxQ < 0 {
 			maxQ = 0
@@ -109,27 +148,34 @@ func (m model) metrics() frameMetrics {
 	if showRules {
 		inputTextY++
 	}
-	inputBotBarY := inputTextY + inputTextRows - 1
+	inputTextY += inputPadRows
+	inputBotBarY := inputTextY + inRows + inputPadRows - 1
 	if showRules {
-		inputBotBarY = inputTextY + inputTextRows
+		inputBotBarY++
 	}
 	statusBarY := inputBotBarY + 1
 
 	return frameMetrics{
-		chatW:        chatW,
-		vpH:          vpH,
-		maxBodyH:     maxBodyH,
-		bodyH:        bodyH,
-		queuedH:      queuedH,
-		queuedLines:  queuedLines,
-		showRules:    showRules,
-		activityY:    activityY,
-		queuedY:      queuedY,
-		inputTopBarY: inputTopBarY,
-		inputTextY:   inputTextY,
-		inputBotBarY: inputBotBarY,
-		statusBarY:   statusBarY,
-		statusBarH:   statusH,
+		chatW:          chatW,
+		vpH:            vpH,
+		maxBodyH:       maxBodyH,
+		bodyH:          bodyH,
+		activityLine:   activityLine,
+		activityTopGap: activityTopGap,
+		activityBotGap: activityBotGap,
+		activityH:      activityH,
+		queuedH:        queuedH,
+		queuedLines:    queuedLines,
+		showRules:      showRules,
+		inputPadRows:   inputPadRows,
+		inputTextRows:  inRows,
+		activityY:      activityY,
+		queuedY:        queuedY,
+		inputTopBarY:   inputTopBarY,
+		inputTextY:     inputTextY,
+		inputBotBarY:   inputBotBarY,
+		statusBarY:     statusBarY,
+		statusBarH:     statusH,
 	}
 }
 
@@ -172,19 +218,26 @@ func (m model) View() tea.View {
 		rows = append(rows, chatLines[i]+sb)
 	}
 
-	// === 2. 活动状态行（spinner / 耗时 / 完成摘要）===
-	rows = append(rows, m.statusFooterLine(m.width))
+	// === 2. 活动状态区（空闲 1 行留白；活跃时上下呼吸留白包夹 spinner / 耗时 / 完成摘要）===
+	blankFull := strings.Repeat(" ", m.width)
+	for i := 0; i < mtr.activityTopGap; i++ {
+		rows = append(rows, blankFull)
+	}
+	rows = append(rows, mtr.activityLine)
+	for i := 0; i < mtr.activityBotGap; i++ {
+		rows = append(rows, blankFull)
+	}
 
 	// === 3. 排队待发送消息区（流式期间有排队才占行）===
 	if mtr.queuedH > 0 {
 		rows = append(rows, mtr.queuedLines...)
 	}
 
-	// === 4. 输入框（Claude Code 风格：上细线 + ❯ 3 行编辑区 + 下细线）===
+	// === 4. 输入框（Claude Code 风格：上细线 + 对称呼吸留白 + 动态 1..6 行编辑区 + 下细线）===
 	if mtr.showRules {
 		rows = append(rows, m.inputRuleLine(m.width))
 	}
-	inputRows := m.renderInputRows(mtr.chatW)
+	inputRows := m.renderInputRows(mtr.chatW, mtr.inputTextRows, mtr.inputPadRows)
 	for _, r := range inputRows {
 		rows = append(rows, r)
 	}

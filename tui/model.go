@@ -1397,6 +1397,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 输入区收进左列(与对话同宽):textarea 宽 = leftW - gutter。
 		// 状态栏占满全高、分隔线贯穿到底,所以输入不再横跨整宽。gutter 由 view.go 单独画。
 		m.input.SetWidth(leftW - inputGutterWidth)
+		m.syncInputHeight()
 		// 窗口尺寸变了 → wrap 重算 → 老 line 号失效,必须清选区
 		m.selecting = false
 		m.inputSelecting = false
@@ -2248,6 +2249,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// textarea 没有 SetCursor 线性接口,SetValue 后用 CursorEnd() 跳到末尾。
 				m.input.SetValue(matches[m.commandPaletteIdx].name)
 				m.input.CursorEnd()
+				m.syncInputHeight()
 				m.commandPaletteIdx = 0
 				return m, nil
 			case "enter":
@@ -2260,13 +2262,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if slashCommandNeedsArg(chosen) {
 					m.input.SetValue(chosen + " ")
 					m.input.CursorEnd()
+					m.syncInputHeight()
 					return m, nil
 				}
 				m.input.SetValue("")
+				m.syncInputHeight()
 				return m, m.handleSlashCommand(chosen)
 			case "esc":
 				// 取消:清掉正在敲的 "/命令",面板随 value 清空而消失。
 				m.input.SetValue("")
+				m.syncInputHeight()
 				m.attachedImagePaths = nil
 				m.commandPaletteIdx = 0
 				return m, nil
@@ -2312,6 +2317,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					runes := []rune(m.input.Value())
 					m.input.SetValue(string(runes[:start]) + "@" + chosen + suffix + string(runes[end:]))
 					m.input.CursorEnd()
+					m.syncInputHeight()
 					m.fileMentionIdx = 0
 					return m, nil
 				}
@@ -2335,7 +2341,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.attachedImagePaths = nil
 				m.inputSelecting = false
 				m.lastCtrlCAt = time.Time{}
-				m.input.SetHeight(inputTextRows) // 多行清空后把视口/高度复位
+				m.syncInputHeight() // 多行清空后自动回落单行高度
 				return m, nil
 			}
 			// 输入框为空时才走"双击退出"保护:防止误触一下就退。
@@ -2422,6 +2428,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// 仅当输入框为空时回填,不覆盖用户已敲入的新内容。
 				if strings.TrimSpace(m.input.Value()) == "" && m.pendingInputOriginal != "" {
 					m.input.SetValue(m.pendingInputOriginal)
+					m.syncInputHeight()
 				}
 				m.refreshViewport()
 				return m, nil
@@ -2481,10 +2488,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.input.InsertRune('\n')
-			// InsertRune 直调不会重定位 textarea 内部视口(只有走 textarea.Update 末尾才会),
-			// 在已满 3 行时插入新行后光标会跑到可视区外、被钳回行首。SetHeight(同值)内部会
-			// 调 repositionView 把视口滚到光标行,且不动光标——以此手动触发一次重定位。
-			m.input.SetHeight(inputTextRows)
+			// 动态调整高度并触发 textarea 内部视口重定位到光标行。
+			m.syncInputHeight()
 			return m, nil
 		case "ctrl+b":
 			// 显示/隐藏右侧状态栏(chat 铺满整宽);记忆到 meta。
@@ -2520,6 +2525,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.broadcastQueued() // 终端排队也同步到 web 的待发送区
 				m.pushInputHistory(q)
 				m.input.SetValue("")
+				m.syncInputHeight()
 				m.refreshViewport()
 				return m, nil
 			}
@@ -2531,9 +2537,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if name, ok := bareSlashNeedsArg(input); ok {
 				m.input.SetValue(name + " ")
 				m.input.CursorEnd()
+				m.syncInputHeight()
 				return m, nil
 			}
 			m.input.SetValue("")
+			m.syncInputHeight()
 			m.pushInputHistory(input)
 			var cmd tea.Cmd
 			m, cmd = m.submitUserInput(input)
@@ -3254,6 +3262,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.input, inputCmd = m.input.Update(msg)
 	cmds = append(cmds, inputCmd)
 
+	if m.input.Value() != beforeVal {
+		m.syncInputHeight()
+	}
+
 	// 输入框内容已更新,据新值同步 @ 文件提及选择器的缓存(激活时懒构建、退出时清空)。
 	m.syncFileMention()
 
@@ -3372,6 +3384,7 @@ func saveAttachedImage(data []byte, index int) (string, error) {
 // insertImagePlaceholder 在输入框当前光标位置插入第 n 张图的引用。
 func (m *model) insertImagePlaceholder(n int) {
 	m.input.InsertString(fmt.Sprintf(" [Image #%d] ", n))
+	m.syncInputHeight()
 }
 
 // reconcileAttachedImages 按输入框文本里还残留哪些 [Image #N] 占位符,裁剪待发图片列表。
@@ -3661,6 +3674,7 @@ func (m *model) undoLastTurn() {
 	// 原输入回填(仅当输入框为空,不覆盖用户已敲入的新内容)。
 	if strings.TrimSpace(m.input.Value()) == "" && undone != "" {
 		m.input.SetValue(undone)
+		m.syncInputHeight()
 	}
 	m.appendChat("System", T("undo.done"))
 	m.refreshViewport()
@@ -4068,10 +4082,12 @@ func (m *model) insertPastedText(text string) tea.Cmd {
 		m.nextPasteID++
 		m.pastedTexts[id] = text
 		m.input.InsertString(formatPastedTextRef(id, numLines))
+		m.syncInputHeight()
 		return nil
 	}
 	var c tea.Cmd
 	m.input, c = m.input.Update(tea.PasteMsg{Content: text})
+	m.syncInputHeight()
 	return c
 }
 
@@ -4474,6 +4490,11 @@ func (m *model) renderChatBaseContent(w int) string {
 
 func (m *model) refreshViewport() {
 	atBottom := m.chatViewport.AtBottom()
+	if m.width > 0 && m.height > 0 {
+		if _, vpH := m.layout(); m.chatViewport.Height() != vpH {
+			m.chatViewport.SetHeight(vpH)
+		}
+	}
 	w := m.chatViewport.Width()
 
 	content := m.renderChatDisplayContent(w)
@@ -4528,6 +4549,7 @@ func (m *model) navigateHistoryUp() {
 	}
 	m.input.SetValue(m.inputHistory[m.inputHistoryIndex])
 	m.input.CursorEnd()
+	m.syncInputHeight()
 }
 
 // navigateHistoryDown 翻阅下一条（更新的）历史消息；到底则恢复草稿并退出翻阅。
@@ -4539,10 +4561,12 @@ func (m *model) navigateHistoryDown() {
 		m.inputHistoryIndex++
 		m.input.SetValue(m.inputHistory[m.inputHistoryIndex])
 		m.input.CursorEnd()
+		m.syncInputHeight()
 	} else {
 		// 已翻到最新（或超出）：恢复草稿，退出翻阅态
 		m.input.SetValue(m.inputDraft)
 		m.input.CursorEnd()
+		m.syncInputHeight()
 		m.inputHistoryIndex = -1
 		m.inputDraft = ""
 	}

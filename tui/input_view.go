@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	// inputTextRows 是输入框 textarea 的固定显示行数（内容超出靠 ↑/↓ 滚动 textarea）。
-	inputTextRows = 3
+	// inputTextRows 是输入框 textarea 的初始单行高度（随多行/折行自动增高至 inputMaxTextRows）。
+	inputTextRows    = 1
+	inputMinTextRows = 1
+	inputMaxTextRows = 6
 	// inputGutterWidth 是输入区左侧固定 gutter 列宽：首行 "❯ "，续行 "  "。
 	inputGutterWidth = 2
 	// scrollbarWidth 是最右侧滚动条列宽：1 列。
@@ -22,6 +24,125 @@ const (
 	// queuedMaxRows 排队区最多显示条数，超出折叠成 "… +N"。
 	queuedMaxRows = 5
 )
+
+// wrappedVisualRows 估算单条逻辑行在 width 列宽内软折行后的可见行数（对齐 textarea 折行逻辑）。
+func wrappedVisualRows(line string, width int) int {
+	if width <= 0 || line == "" {
+		return 1
+	}
+	if ansi.StringWidth(line) <= width {
+		return 1
+	}
+	rows := 1
+	col := 0
+	runes := []rune(line)
+	for i := 0; i < len(runes); {
+		// 按连续非空格段（词）或单个空格/宽字符推进，接近 textarea 词折行表现
+		if runes[i] == ' ' {
+			if col+1 > width {
+				rows++
+				col = 0
+			}
+			col++
+			i++
+			continue
+		}
+		// 检查是否为连续 ASCII 词（不含空格）
+		if runes[i] < 0x80 {
+			j := i
+			wordW := 0
+			for j < len(runes) && runes[j] != ' ' && runes[j] < 0x80 {
+				wordW++
+				j++
+			}
+			if col > 0 && col+wordW > width && wordW <= width {
+				rows++
+				col = wordW
+			} else {
+				for k := i; k < j; k++ {
+					if col+1 > width {
+						rows++
+						col = 0
+					}
+					col++
+				}
+			}
+			i = j
+			continue
+		}
+		rw := ansi.StringWidth(string(runes[i]))
+		if rw <= 0 {
+			rw = 1
+		}
+		if col > 0 && col+rw > width {
+			rows++
+			col = rw
+		} else {
+			col += rw
+		}
+		i++
+	}
+	return rows
+}
+
+// desiredInputTextRows 根据输入框文本内容与可用列宽计算理想显示行数，夹在 [inputMinTextRows, maxRows]。
+func desiredInputTextRows(val string, width, maxRows int) int {
+	if maxRows < inputMinTextRows {
+		maxRows = inputMinTextRows
+	}
+	if val == "" {
+		return inputMinTextRows
+	}
+	lines := strings.Split(val, "\n")
+	total := 0
+	for _, ln := range lines {
+		total += wrappedVisualRows(ln, width)
+		if total >= maxRows {
+			return maxRows
+		}
+	}
+	if total < inputMinTextRows {
+		return inputMinTextRows
+	}
+	return total
+}
+
+// syncInputHeight 按当前输入内容动态调整 textarea 高度（初始 1 行，超出一行自动增高至上限，
+// 清空后自动回落 1 行），并同步调整 chatViewport 高度以防遮挡。
+func (m *model) syncInputHeight() {
+	taW := m.input.Width()
+	if taW <= 0 && m.width > 0 {
+		taW = m.width - scrollbarWidth - inputGutterWidth
+	}
+	maxRows := inputMaxTextRows
+	if m.height > 0 {
+		// 矮终端给聊天区与上下边留足空间
+		nonInput := 1 + m.statusBarHeight()
+		if m.height >= 8 {
+			nonInput += 2
+		}
+		if m.height >= 12 {
+			nonInput += 2 // 上下内部呼吸空行
+		}
+		if capH := m.height - nonInput - 2; capH < maxRows {
+			if capH < inputMinTextRows {
+				capH = inputMinTextRows
+			}
+			maxRows = capH
+		}
+	}
+	target := desiredInputTextRows(m.input.Value(), taW, maxRows)
+	prev := m.input.Height()
+	m.input.SetHeight(target)
+	if target != prev && m.width > 0 && m.height > 0 {
+		atBottom := m.chatViewport.AtBottom()
+		_, vpH := m.layout()
+		m.chatViewport.SetHeight(vpH)
+		if atBottom {
+			m.chatViewport.GotoBottom()
+		}
+	}
+}
 
 // statusColor 返回运行状态对应的克制语义色。
 func statusColor(s string) color.Color {
@@ -77,8 +198,12 @@ func (m model) inputRuleLine(width int) string {
 	return lipgloss.NewStyle().Foreground(m.inputBorderColor()).Render(strings.Repeat("─", width))
 }
 
-// renderInputRows 渲染输入框 textarea（含左侧 ❯ 提示符与拖拽选区高亮），返回固定 inputTextRows 行。
-func (m model) renderInputRows(chatW int) []string {
+// renderInputRows 渲染输入框（含上下对称呼吸空行、左侧 ❯ 提示符与拖拽选区高亮），
+// 返回 padRows + textRows + padRows 行，随输入内容动态伸缩。
+func (m model) renderInputRows(chatW, textRows, padRows int) []string {
+	if textRows < 1 {
+		textRows = 1
+	}
 	taW := chatW - inputGutterWidth
 	if taW < 1 {
 		taW = 1
@@ -94,18 +219,25 @@ func (m model) renderInputRows(chatW int) []string {
 		prompt = lipgloss.NewStyle().Foreground(dimColor).Bold(true).Render("❯ ")
 	}
 	blankGutter := strings.Repeat(" ", inputGutterWidth)
+	fullBlank := strings.Repeat(" ", chatW+scrollbarWidth)
 
-	rows := make([]string, inputTextRows)
-	for i := 0; i < inputTextRows; i++ {
+	rows := make([]string, 0, textRows+padRows*2)
+	for i := 0; i < padRows; i++ {
+		rows = append(rows, fullBlank)
+	}
+	for i := 0; i < textRows; i++ {
 		tl := ""
 		if i < len(taLines) {
 			tl = taLines[i]
 		}
 		if i == 0 {
-			rows[i] = prompt + tl
+			rows = append(rows, prompt+tl)
 		} else {
-			rows[i] = blankGutter + tl
+			rows = append(rows, blankGutter+tl)
 		}
+	}
+	for i := 0; i < padRows; i++ {
+		rows = append(rows, fullBlank)
 	}
 	return rows
 }
