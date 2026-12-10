@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"axoncode/agent"
 	"axoncode/agent/router"
 	"axoncode/mcp"
@@ -10,6 +9,7 @@ import (
 	"axoncode/tools"
 	"axoncode/web"
 	"axoncode/workflow"
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -2908,8 +2908,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 语义路由资产的最终状态。就绪不打扰用户(它只是个静默增强);
 		// 失败必须说一声 —— 关键词表已删除,语义是入口路由的唯一判据,它没起来就等于
 		// 完全不做自动路由。用户不知情的话只会觉得"复杂任务怎么老是用 flash 起手"。
-		if msg.status == router.StatusFailed {
-			note := "语义模型下载失败,**入口自动路由未启用** —— 起手一律 flash," +
+		if msg.status == router.StatusDownloadFailed || msg.status == router.StatusInitFailed {
+			note := fmt.Sprintf("语义模型%s，**入口自动路由未启用** —— 起手一律 flash，", msg.status) +
 				"由模型在执行中按需 SwitchModel 自行升到 pro,不影响正常使用。下次启动会重试。\n\n" +
 				"失败原因:" + msg.err
 			m.chatContent.Open(kindSystem, note)

@@ -29,7 +29,7 @@ type embedder struct {
 
 var active atomic.Pointer[embedder]
 
-// loadEmbedder 加载模型 + 分词器并发布。失败返回 err,调用方据此置 StatusFailed。
+// loadEmbedder 加载模型 + 分词器并发布。失败返回 err,调用方据此置 StatusInitFailed。
 func loadEmbedder(dir string) error {
 	raw, err := os.ReadFile(filepath.Join(dir, tokenizerFile))
 	if err != nil {

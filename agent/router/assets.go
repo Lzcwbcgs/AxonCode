@@ -62,10 +62,11 @@ var (
 type Status int
 
 const (
-	StatusDisabled    Status = iota // 未启用(用户没开)
-	StatusDownloading               // 下载中
-	StatusReady                     // 就绪,语义路由生效
-	StatusFailed                    // 下载/加载失败,入口路由不启用
+	StatusDisabled       Status = iota // 未启用(用户没开)
+	StatusDownloading                  // 下载中
+	StatusReady                        // 就绪,语义路由生效
+	StatusDownloadFailed               // 下载或完整性校验失败
+	StatusInitFailed                   // 运行库或推理会话初始化失败
 )
 
 func (s Status) String() string {
@@ -74,8 +75,10 @@ func (s Status) String() string {
 		return "下载中"
 	case StatusReady:
 		return "就绪"
-	case StatusFailed:
+	case StatusDownloadFailed:
 		return "下载失败"
+	case StatusInitFailed:
+		return "初始化失败"
 	default:
 		return "未启用"
 	}
@@ -203,28 +206,31 @@ func srcHost(rawURL string) string {
 func ensureAssets() (Status, string) {
 	dir, err := AssetDir()
 	if err != nil {
-		setStatus(StatusFailed, err)
+		setStatus(StatusDownloadFailed, err)
 		s, m := CurrentStatus()
 		return s, m
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		setStatus(StatusFailed, err)
+		setStatus(StatusDownloadFailed, err)
 		s, m := CurrentStatus()
 		return s, m
 	}
 
+	ortDir, err := ortCacheDir()
+	if err != nil {
+		setStatus(StatusInitFailed, err)
+		return CurrentStatus()
+	}
+	// ONNX Runtime is shared with OCR and may be missing even with a valid model cache.
+	if _, err := os.Stat(filepath.Join(ortDir, ocr.ORTLibName())); err != nil {
+		setStatus(StatusDownloading, nil)
+	}
+	if err := ocr.EnsureORT(ortDir, nil); err != nil {
+		setStatus(StatusDownloadFailed, fmt.Errorf("下载或解压 ONNX Runtime 失败: %w", err))
+		return CurrentStatus()
+	}
 	if !assetsReady(dir) {
 		setStatus(StatusDownloading, nil)
-		// ORT 动态库与 OCR 共用一份(见 ocr.EnsureORT):库只下一次,版本也只在一处维护。
-		ortDir, err := ortCacheDir()
-		if err == nil {
-			err = ocr.EnsureORT(ortDir, nil)
-		}
-		if err != nil {
-			setStatus(StatusFailed, fmt.Errorf("准备 onnxruntime 失败: %w", err))
-			s, m := CurrentStatus()
-			return s, m
-		}
 		for _, a := range []struct {
 			urls   []string
 			name   string
@@ -235,7 +241,7 @@ func ensureAssets() (Status, string) {
 			{tokenizerURLs, tokenizerFile, tokenizerBytes, tokenizerSHA256},
 		} {
 			if err := fetchAsset(dir, a.urls, a.name, a.size, a.digest); err != nil {
-				setStatus(StatusFailed, err)
+				setStatus(StatusDownloadFailed, err)
 				s, m := CurrentStatus()
 				return s, m
 			}
@@ -243,7 +249,7 @@ func ensureAssets() (Status, string) {
 	}
 
 	if err := loadEmbedder(dir); err != nil {
-		setStatus(StatusFailed, err)
+		setStatus(StatusInitFailed, err)
 		s, m := CurrentStatus()
 		return s, m
 	}
