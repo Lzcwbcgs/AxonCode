@@ -272,7 +272,7 @@ func EnsureORT(cacheDir string, onProgress ProgressFunc) error {
 	return downloadAndExtractORT(cacheDir, onProgress)
 }
 
-// DownloadTo 把 url 下到 destPath(带镜像回退与进度回调),供其它模块下载自己的模型资产。
+// DownloadTo downloads directly from url, without rewriting it through mirrors.
 func DownloadTo(url, destPath, displayName string, onProgress ProgressFunc) error {
-	return downloadFile(mirrorCandidates(url), destPath, displayName, onProgress)
+	return tryDownload(url, destPath, displayName, onProgress)
 }

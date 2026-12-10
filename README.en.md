@@ -167,7 +167,7 @@ top similarity to the "escalate to pro" set ≥ 0.91
 otherwise                                            → flash (fallback)
 ```
 
-It compares **whole-sentence meaning**, not keyword containment — "tweak the style of this one line" is not escalated just because it says "optimize", and "where is the design mockup folder" is not caught by "design". On first run it downloads a quantized multilingual-e5-small in the background (118 MB; sources tried in order: ModelScope → hf-mirror → HuggingFace) and **never blocks startup**. Until it is ready — or if the download fails — no entry routing happens at all and every turn starts on flash.
+It compares **whole-sentence meaning**, not keyword containment — "tweak the style of this one line" is not escalated just because it says "optimize", and "where is the design mockup folder" is not caught by "design". On first run it downloads a quantized multilingual-e5-small in the background (118 MB; the model and tokenizer come from Xenova on Hugging Face and are verified with SHA-256) and **never blocks startup**. Until it is ready — or if the download fails — no entry routing happens at all and every turn starts on flash.
 
 > `/model flash|pro` pins the model and bypasses routing; only `auto` (the default) runs the rules above. The starting model is locked for the turn; the model may `SwitchModel` up to pro mid-turn but never back down (switching models invalidates the whole prompt cache).
 

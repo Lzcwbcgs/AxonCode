@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -24,38 +22,18 @@ const (
 	modelFile     = "e5-small-quantized.onnx"
 	tokenizerFile = "e5-small-tokenizer.json"
 
-	// 指纹取自 Xenova 在 Hugging Face 的原始文件，三个下载源共用同一组。
+	// 指纹取自 Xenova 在 Hugging Face 的原始文件。
 	modelBytes      = 118308185
 	tokenizerBytes  = 17082730
 	modelSHA256     = "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
 	tokenizerSHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
 )
 
-// 下载源按顺序尝试,前一个失败就换下一个。
-//
-// **ModelScope 排第一是因为国内可直连**:它是阿里的模型社区、机房在境内,不需要任何代理。
-// hf-mirror.com 虽然也是为国内做的镜像,但它是第三方个人维护、没有 SLA;huggingface.co
-// 则在国内基本要走代理。各来源的文件都必须匹配固定的 SHA-256。
-//
-// 多源不是锦上添花:关键词表删除后,语义模型是入口路由的唯一判据 ——
-// 下不下来直接决定这个功能有没有(见 router.go 包注释),单点源撑不起这个责任。
-//
-// 模型用 Xenova 的**量化版**(118 MB)而不是全精度(470 MB):这东西每个用户都要下一遍,
-// 而路由只需要"够用的语义区分度",不是检索精度。Xenova 那份还是自包含单文件,
-// 没有 external-data(.onnx_data)外挂权重 —— 官方 intfloat 那份和 onnx-community 的 bge
-// 都是外挂式,只下主文件会加载失败。
-var (
-	modelURLs = []string{
-		"https://modelscope.cn/models/Xenova/multilingual-e5-small/resolve/master/onnx/model_quantized.onnx",
-		"https://hf-mirror.com/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx",
-		"https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx",
-	}
-	// 配套的 HF tokenizer.json(Unigram,25 万词表)。
-	tokenizerURLs = []string{
-		"https://modelscope.cn/models/Xenova/multilingual-e5-small/resolve/master/tokenizer.json",
-		"https://hf-mirror.com/Xenova/multilingual-e5-small/resolve/main/tokenizer.json",
-		"https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json",
-	}
+// Xenova's quantized ONNX model includes its weights in a single file.
+const (
+	xenovaAssetBaseURL = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/"
+	modelURL           = xenovaAssetBaseURL + "onnx/model_quantized.onnx"
+	tokenizerURL       = xenovaAssetBaseURL + "tokenizer.json"
 )
 
 // Status 是资产就绪状态,给 UI 显示用。
@@ -164,7 +142,7 @@ func EnsureAssetsAsync(onDone func(Status, string)) {
 }
 
 // fetchAsset only publishes files that match the pinned digest.
-func fetchAsset(dir string, urls []string, name string, size int64, digest string) error {
+func fetchAsset(dir string, url, name string, size int64, digest string) error {
 	dest := filepath.Join(dir, name)
 	if verifyAsset(dest, size, digest) == nil {
 		return nil
@@ -176,31 +154,16 @@ func fetchAsset(dir string, urls []string, name string, size int64, digest strin
 	defer os.RemoveAll(staging)
 	tmp := filepath.Join(staging, name)
 
-	var fails []string
-	for _, u := range urls {
-		err := ocr.DownloadTo(u, tmp, name, nil)
-		if err == nil {
-			err = verifyAsset(tmp, size, digest)
-		}
-		if err != nil {
-			fails = append(fails, fmt.Sprintf("%s: %v", srcHost(u), err))
-			continue
-		}
-		if err := os.Rename(tmp, dest); err != nil {
-			return fmt.Errorf("保存 %s 失败: %w", name, err)
-		}
-		return nil
+	if err := ocr.DownloadTo(url, tmp, name, nil); err != nil {
+		return fmt.Errorf("下载 %s 失败: %w", name, err)
 	}
-	return fmt.Errorf("下载 %s 失败,%d 个源都不可用 —— %s",
-		name, len(urls), strings.Join(fails, ";"))
-}
-
-// srcHost 从 URL 里取主机名,用于错误信息。取不出来就用原串(错误信息不值得为它失败)。
-func srcHost(rawURL string) string {
-	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		return u.Host
+	if err := verifyAsset(tmp, size, digest); err != nil {
+		return fmt.Errorf("校验 %s 失败: %w", name, err)
 	}
-	return rawURL
+	if err := os.Rename(tmp, dest); err != nil {
+		return fmt.Errorf("保存 %s 失败: %w", name, err)
+	}
+	return nil
 }
 
 func ensureAssets() (Status, string) {
@@ -232,15 +195,15 @@ func ensureAssets() (Status, string) {
 	if !assetsReady(dir) {
 		setStatus(StatusDownloading, nil)
 		for _, a := range []struct {
-			urls   []string
+			url    string
 			name   string
 			size   int64
 			digest string
 		}{
-			{modelURLs, modelFile, modelBytes, modelSHA256},
-			{tokenizerURLs, tokenizerFile, tokenizerBytes, tokenizerSHA256},
+			{modelURL, modelFile, modelBytes, modelSHA256},
+			{tokenizerURL, tokenizerFile, tokenizerBytes, tokenizerSHA256},
 		} {
-			if err := fetchAsset(dir, a.urls, a.name, a.size, a.digest); err != nil {
+			if err := fetchAsset(dir, a.url, a.name, a.size, a.digest); err != nil {
 				setStatus(StatusDownloadFailed, err)
 				s, m := CurrentStatus()
 				return s, m
