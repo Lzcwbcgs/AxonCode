@@ -1,0 +1,97 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# goreleaser 配置:推 vX.Y.Z tag 后 GitHub Actions 触发本配置,自动 build 5 平台二进制并发 Release。
+# 本地试跑: goreleaser release --snapshot --clean --skip=publish
+
+version: 2
+
+project_name: axoncode
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: axoncode
+    main: ./
+    binary: axoncode
+    env:
+      # 不依赖 C 工具链:OCR 走 purego 运行时 dlopen,一份 runner 全搞定。
+      # 注意:purego 用 cgo_import_dynamic,linux 产物仍是 glibc 动态链接(非纯静态),
+      # 因此 Alpine/musl 上需 gcompat+libc6-compat 兼容层(见 install.sh 与 issue #99)。
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      # Windows arm64 OCR 依赖的 onnxruntime 在该平台测试少,先关闭;有人要可后续开。
+      - goos: windows
+        goarch: arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.date={{.Date}}
+      - -X axoncode/tui.releaseRepository={{ if index .Env "GITHUB_REPOSITORY" }}{{ .Env.GITHUB_REPOSITORY }}{{ end }}
+      # 内嵌 skill 版本随发布版本走:发布版只在升级到新版本时刷新一次内置 skill,
+      # 而不是像默认 "dev" 那样每次启动都重新解压(还会覆盖用户的本地修改)。
+      - -X axoncode/skill.builtinVersion={{.Version}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    # 例: axoncode_0.1.0_darwin_arm64.tar.gz (注意 .Version 不带 v 前缀,与 .Tag 不同)
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_
+      {{- if eq .Os "darwin" }}darwin
+      {{- else if eq .Os "linux"  }}linux
+      {{- else if eq .Os "windows" }}windows{{ end }}_
+      {{- if eq .Arch "amd64" }}amd64
+      {{- else if eq .Arch "arm64" }}arm64{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE*
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Others
+      order: 999
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "merge conflict"
+      - Merge pull request
+      - Merge remote-tracking branch
+      - Merge branch
+
+release:
+  draft: false
+  prerelease: auto
+  name_template: "v{{.Version}}"
+  header: |
+    AxonCode {{ .Tag }}

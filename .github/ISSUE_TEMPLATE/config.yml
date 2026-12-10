@@ -1,0 +1,3 @@
+# 关闭空白 issue:强制走上面的模版,避免「随便提」缺信息。
+# Disable blank issues: force using a template so reports carry the needed info.
+blank_issues_enabled: false

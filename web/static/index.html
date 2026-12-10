@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AxonCode webui</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="vendor/vue.global.prod.js"></script>
+  <script src="vendor/marked.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">AxonCode<span class="brand-sub">webui</span></div>
+      <div class="conn" :class="connected ? 'on' : 'off'">
+        <span class="dot"></span>{{ connected ? t('connected') : t('reconnecting') }}
+      </div>
+      <div v-if="streaming" class="streaming-tag">{{ t('streaming') }}</div>
+      <select class="lang-select" :value="lang" @change="setLang($event.target.value)">
+        <option value="zh">中文</option>
+        <option value="en">English</option>
+      </select>
+      <!-- GitHub 仓库入口(issue #182)。图标内联 SVG,不引外链:整个 web UI 的资源都是
+           本地 vendor 的,面板常跑在内网 / 离线机器上,引远端图标会裂图。 -->
+
+    </header>
+
+    <main class="layout">
+      <!-- 最左:会话列表(顶部新建按钮) -->
+      <nav class="sessions-pane" :class="{ collapsed: sidebarCollapsed }">
+        <button class="new-session-btn" :disabled="streaming" @click="newSession">{{ t('session.new') }}</button>
+        <div class="sessions-list">
+          <div v-if="!sessions.length" class="empty">—</div>
+          <div v-for="s in sessions" :key="s.id"
+               class="session-item" :class="{ active: s.active }"
+               :title="s.title">
+            <span class="box" @click="switchSession(s.id)">{{ s.active ? '▸' : ' ' }}</span>
+            <span class="session-title" @click="switchSession(s.id)">{{ s.title || t('session.untitled') }}</span>
+            <button class="session-menu-btn" @click.stop="toggleMenu(s.id)">…</button>
+            <div class="session-menu" v-if="menuOpen === s.id" @click.stop>
+              <button @click="renameSession(s)">{{ t('session.rename') }}</button>
+              <!-- 默认会话(rootDir 老会话)不可删:按钮置灰 + 悬停提示,但仍可点 —— 点了弹 toast 说明,
+                   绝不用 disabled(禁用按钮不触发 click,会变成"点了没反应",issue #141)。 -->
+              <button class="danger" :class="{ muted: s.id === 'default' }"
+                      :title="s.id === 'default' ? t('session.delete.default_hint') : ''"
+                      @click="deleteSession(s)">{{ t('session.delete') }}</button>
+            </div>
+          </div>
+        </div>
+        <!-- 左栏底部操作:压缩会话 / MCP 管理 / Skill 管理 -->
+        <div class="pane-actions">
+          <button :disabled="streaming" @click="compact">🗜 {{ t('act.compact') }}</button>
+          <button @click="openMcp">🔌 {{ t('act.mcp') }}</button>
+          <button @click="openSkill">🧩 {{ t('act.skill') }}</button>
+        </div>
+      </nav>
+
+      <!-- 中:聊天 -->
+      <section class="chat">
+        <!-- 顶栏:左右两个折叠按钮(始终可见,折叠后用它再展开) -->
+        <div class="chat-topbar">
+          <button class="pane-toggle" @click="toggleSidebar"
+                  :title="sidebarCollapsed ? t('pane.show_sessions') : t('pane.hide_sessions')">
+            {{ sidebarCollapsed ? '☰' : '⟨' }}
+          </button>
+          <div class="topbar-spacer"></div>
+          <button class="pane-toggle" @click="toggleStatus"
+                  :title="statusCollapsed ? t('pane.show_status') : t('pane.hide_status')">
+            {{ statusCollapsed ? '☷' : '⟩' }}
+          </button>
+        </div>
+        <div class="messages" ref="msgList">
+          <!-- 空会话:补一句欢迎语,避免一片空白 -->
+          <div v-if="!messages.length && !streaming" class="welcome">
+            <div class="welcome-brand">AxonCode</div>
+            <div class="welcome-text">{{ t('welcome') }}</div>
+          </div>
+          <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
+            <!-- 工具调用:内联紧凑条,可展开看参数/输出 -->
+            <details v-if="m.role === 'tool'" class="chat-tool" :class="m.status">
+              <summary>
+                <span class="box">{{ toolIcon(m.status) }}</span>
+                <span class="tool-name">{{ m.name }}</span>
+                <span class="tool-arg" v-if="mainArg(m)">{{ mainArg(m) }}</span>
+              </summary>
+              <pre class="tool-args" v-if="m.args">{{ m.args }}</pre>
+              <pre class="tool-out" v-if="m.output">{{ m.output }}</pre>
+            </details>
+            <template v-else-if="m.role === 'user'">
+              <div class="role">{{ t('you') }}</div>
+              <div class="bubble user-text">{{ m.content }}</div>
+            </template>
+            <!-- 思考过程暗显(/thinking 打开):内联在回复之前,次级弱化不抢焦点 -->
+            <template v-else-if="m.role === 'thinking'">
+              <div class="role">💭 {{ t('footer.thinking') }}</div>
+              <div class="bubble thinking-text">{{ m.content }}</div>
+            </template>
+            <!-- AskUser 作答折叠档案:问题 + 已选答案,留在对话流里(issue #134) -->
+            <template v-else-if="m.role === 'ask-record'">
+              <div class="bubble ask-record md" v-html="render(m.content)"></div>
+            </template>
+            <!-- assistant:仅当有实际内容时才出气泡,空消息不渲染空卡片 -->
+            <template v-else-if="m.content && m.content.trim()">
+              <div class="role">axoncode</div>
+              <div class="bubble md" v-html="render(m.content)"></div>
+            </template>
+          </div>
+          <div v-if="thinking" class="msg assistant">
+            <div class="role">axoncode</div>
+            <div class="bubble typing"><span></span><span></span><span></span></div>
+          </div>
+          <!-- 实时活动清单(像 TUI:对话区底部的 todo / 计划,随状态实时勾选) -->
+          <div v-if="plan.length || step.length" class="chat-plan">
+            <div v-if="plan.length" class="chat-plan-group">
+              <div class="chat-plan-title">📋 {{ t('panel.todo') }} {{ planDone(plan) }}/{{ plan.length }}</div>
+              <div v-for="p in plan" :key="p.id" class="plan-item" :class="p.status">
+                <span class="box">{{ planIcon(p.status) }}</span>
+                <div class="plan-body">
+                  <div class="plan-title">{{ p.title }}<span class="tag" v-if="p.model">[{{ p.model }}]</span></div>
+                  <div class="plan-sum" v-if="p.summary">{{ p.summary }}</div>
+                </div>
+              </div>
+            </div>
+            <div v-if="step.length" class="chat-plan-group">
+              <div class="chat-plan-title">🧩 {{ t('panel.plan') }} {{ planDone(step) }}/{{ step.length }}</div>
+              <div v-for="p in step" :key="p.id" class="plan-item" :class="p.status">
+                <span class="box">{{ planIcon(p.status) }}</span>
+                <div class="plan-body">
+                  <div class="plan-title">{{ p.title }}<span class="tag" v-if="p.model">[{{ p.model }}]</span></div>
+                  <div class="plan-sum" v-if="p.summary">{{ p.summary }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <!-- AskUser 选择题:内联进对话流末尾,随会话一起滚动,不再用居中浮层(issue #134) -->
+          <div v-if="askPending" class="chat-ask">
+            <div class="ask-title">{{ t('ask.title') }}</div>
+            <div v-for="(q, qi) in askPending" :key="qi" class="ask-q">
+              <div class="ask-question">{{ q.question }}<span class="ask-kind">{{ q.multiple ? t('ask.multi') : t('ask.single') }}</span></div>
+              <label v-for="(opt, oi) in q.options" :key="oi" class="ask-opt" :class="{ on: askSel[qi] && askSel[qi][oi] }">
+                <input :type="q.multiple ? 'checkbox' : 'radio'" :name="'q'+qi"
+                       :checked="askSel[qi] && askSel[qi][oi]" @change="toggleAsk(qi, oi, q.multiple)">
+                <span>{{ opt.label }}</span>
+              </label>
+              <!-- 「其他」自由输入(issue #242):预设选项覆盖不到时直接写。非空即视为选中 -->
+              <label class="ask-opt ask-other" :class="{ on: (askCustom[qi] || '').trim() }">
+                <span class="ask-other-label">{{ t('ask.other') }}</span>
+                <input type="text" class="ask-other-input" :placeholder="t('ask.other_ph')"
+                       v-model="askCustom[qi]" @input="onAskCustom(qi, q.multiple)">
+              </label>
+            </div>
+            <div class="ask-actions">
+              <button class="reject" @click="cancelAsk()">{{ t('ask.cancel') }}</button>
+              <button class="approve" @click="submitAsk()">{{ t('ask.submit') }}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls-bar">
+          <!-- 活动状态行(对齐 TUI 输入框上方):状态 · 实时耗时 · 工具,靠左 -->
+          <div class="status-footer" v-if="showStatus">
+            <template v-if="streaming">
+              <span class="sf-dot"></span>
+              <span class="sf-word run">{{ t('footer.' + status) }}</span>
+              <span class="sf-dim">· {{ elapsedText }}</span>
+              <span class="sf-dim" v-if="activeToolName">· {{ activeToolName }}</span>
+            </template>
+            <template v-else-if="status === 'error'">
+              <span class="sf-word err">✗ {{ t('footer.error') }}</span>
+            </template>
+            <template v-else>
+              <span class="sf-word done">✓ {{ t('done.done') }}</span>
+              <span class="sf-dim">· {{ elapsedText }}</span>
+              <span class="sf-dim" v-if="toolCalls.length">· {{ toolCalls.length }} {{ t('done.tools') }}</span>
+            </template>
+          </div>
+          <label class="ctl">
+            <span class="ctl-label">{{ t('panel.routing') }}</span>
+            <select :value="routing" @change="setModel($event.target.value)">
+              <option v-for="o in routingOptions" :key="o" :value="o">{{ o }}</option>
+            </select>
+          </label>
+          <label class="ctl">
+            <span class="ctl-label">{{ t('panel.mode') }}</span>
+            <select :value="mode" @change="setMode($event.target.value)">
+              <option v-for="o in modeOptions" :key="o" :value="o">{{ o }}</option>
+            </select>
+          </label>
+          <label class="ctl">
+            <span class="ctl-label">{{ t('panel.sandbox') }}</span>
+            <select :value="sandbox" @change="setSandbox($event.target.value)">
+              <option v-for="o in sandboxOptions" :key="o" :value="o">{{ o }}</option>
+            </select>
+          </label>
+          <label class="ctl">
+            <span class="ctl-label">{{ t('panel.workingmode') }}</span>
+            <select :value="workingMode" @change="setWorkingMode($event.target.value)">
+              <option v-for="o in workingModeOptions" :key="o" :value="o">{{ o }}</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- 待发送区:流式/压缩中排队的消息,本轮结束后自动依次发出(对齐 TUI 输入框上方,issue #161) -->
+        <div v-if="queued.length" class="queued">
+          <div class="queued-head">⏳ {{ t('queued.title') }}</div>
+          <div v-for="(q, i) in queued" :key="i" class="queued-item">{{ q }}</div>
+        </div>
+
+        <form class="composer" @submit.prevent="send">
+          <ul v-if="mention.active && mentionMatches.length" class="mention-pop">
+            <li v-for="(f, i) in mentionMatches" :key="f"
+                :class="{ sel: i === mention.idx }"
+                @mousedown.prevent="mentionPick(i, true)"
+                @mousemove="mention.idx = i">{{ f }}</li>
+          </ul>
+          <textarea
+            v-model="input"
+            :placeholder="streaming ? t('placeholder.streaming') : t('placeholder.idle')"
+            @keydown="onKey"
+            @input="onInput"
+            @keyup="syncMention"
+            @click="syncMention"
+            @blur="mention.active = false"
+            rows="1"
+            ref="ta"></textarea>
+          <button v-if="streaming" type="button" class="stop-btn" @click="interrupt">{{ t('stop') }}</button>
+          <button type="submit" :disabled="!input.trim()">{{ t('send') }}</button>
+        </form>
+      </section>
+
+      <!-- 右:状态(workspace 段在最上,下面状态/规划/工具三段常驻,无内容时留空) -->
+      <aside class="status" :class="{ collapsed: statusCollapsed }">
+        <div class="sec">
+          <div class="sec-title">◆ {{ t('workspace') }}</div>
+          <div class="ws-path" :title="workspace">{{ workspace || '—' }}</div>
+        </div>
+
+        <div class="sec" v-if="vendor">
+          <div class="sec-title">◆ {{ t('panel.vendor') }}</div>
+          <div class="kv"><span>{{ t('panel.endpoint') }}</span><b class="path" :title="vendor">{{ vendor }}</b></div>
+          <div class="kv" v-if="balance"><span>{{ t('panel.balance') }}</span><b>{{ balance }}</b></div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-title">◆ {{ t('panel.curmodel') }}</div>
+          <div class="kv-val" :title="activeModel">{{ activeModel || '—' }}</div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-title">◆ {{ t('panel.context') }}</div>
+          <div class="kv"><span>{{ t('label.used') }}</span><b>{{ usage ? usage.promptTokens : '—' }}</b></div>
+          <div class="kv"><span>{{ t('label.cache') }}</span><b>{{ cacheRate }}</b></div>
+          <div class="kv"><span>{{ t('label.output') }}</span><b>{{ usage ? usage.completionTokens : '—' }}</b></div>
+        </div>
+
+        <div class="sec" v-if="codegraph">
+          <div class="sec-title">◆ {{ t('panel.codegraph') }}</div>
+          <div class="kv-val">{{ cgLabel(codegraph) }}</div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-title">◆ {{ t('panel.todo') }}</div>
+          <div class="kv-val">{{ plan.length ? planDone(plan) + '/' + plan.length : '—' }}</div>
+        </div>
+
+        <div class="sec">
+          <div class="sec-title">◆ {{ t('panel.plan') }}</div>
+          <div class="kv-val">{{ step.length ? planDone(step) + '/' + step.length : '—' }}</div>
+        </div>
+
+      </aside>
+    </main>
+
+    <!-- review 确认弹层 -->
+    <div v-if="reviewPending" class="review-mask">
+      <div class="review-box">
+        <div class="review-title">{{ t('review.title') }}</div>
+        <div class="review-name">{{ reviewPending.name }}</div>
+        <pre class="review-args">{{ reviewPending.args }}</pre>
+        <div class="review-actions">
+          <button class="approve" @click="review(true)">{{ t('review.approve') }}</button>
+          <button class="reject" @click="review(false)">{{ t('review.reject') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用确认弹层(替代浏览器原生 confirm,issue #141) -->
+    <div v-if="confirmBox" class="review-mask" @click.self="confirmNo()">
+      <div class="review-box confirm-box">
+        <div class="confirm-text">{{ confirmBox.text }}</div>
+        <div class="review-actions">
+          <button class="cancel" @click="confirmNo()">{{ t('confirm.cancel') }}</button>
+          <button :class="confirmBox.danger ? 'reject' : 'approve'" @click="confirmYes()">{{ t('confirm.ok') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用输入弹层(替代浏览器原生 prompt) -->
+    <div v-if="promptBox" class="review-mask" @click.self="promptCancel()">
+      <div class="review-box confirm-box">
+        <div class="confirm-text">{{ promptBox.title }}</div>
+        <input class="prompt-input" ref="promptInput" v-model="promptBox.value"
+               :placeholder="promptBox.placeholder" @keyup.enter="promptOk()" @keyup.esc="promptCancel()">
+        <div class="review-actions">
+          <button class="cancel" @click="promptCancel()">{{ t('confirm.cancel') }}</button>
+          <button class="approve" @click="promptOk()">{{ t('confirm.ok') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MCP 管理弹层 -->
+    <div v-if="mcpShow" class="review-mask" @click.self="mcpShow=false">
+      <div class="review-box mgr-box">
+        <div class="review-title">🔌 {{ t('act.mcp') }}</div>
+        <div class="mgr-list">
+          <div v-if="!mcpList.length" class="empty">{{ t('mgr.none') }}</div>
+          <div v-for="m in mcpList" :key="m.name" class="mgr-item">
+            <div class="mgr-item-main">
+              <div class="mgr-name">{{ m.name }} <span class="mgr-tag">{{ m.transport }}</span></div>
+              <div class="mgr-detail">{{ m.detail }}</div>
+            </div>
+            <button class="mgr-del" @click="deleteMcp(m.name)">{{ t('mgr.delete') }}</button>
+          </div>
+        </div>
+        <div class="mgr-add">
+          <div class="mgr-add-title">{{ t('mgr.add') }}</div>
+          <input v-model="mcpForm.name" :placeholder="t('mcp.name')">
+          <input v-model="mcpForm.command" :placeholder="t('mcp.command')">
+          <input v-model="mcpForm.args" :placeholder="t('mcp.args')">
+          <div class="mgr-or">— {{ t('mcp.or') }} —</div>
+          <input v-model="mcpForm.url" :placeholder="t('mcp.url')">
+          <button class="approve" @click="addMcp">{{ t('mgr.add') }}</button>
+        </div>
+        <div class="review-actions">
+          <button @click="mcpShow=false">{{ t('mgr.close') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Skill 管理弹层(安装 / 已安装 两个 tab) -->
+    <div v-if="skillShow" class="review-mask" @click.self="skillShow=false">
+      <div class="review-box mgr-box mgr-fixed">
+        <div class="review-title">🧩 {{ t('act.skill') }}</div>
+        <div class="mgr-tabs">
+          <button :class="{ on: skillTab==='install' }" @click="skillTab='install'">{{ t('skill.tab.install') }}</button>
+          <button :class="{ on: skillTab==='installed' }" @click="skillTab='installed'">{{ t('skill.tab.installed') }}</button>
+        </div>
+        <div class="mgr-body">
+
+        <!-- 安装 tab：Clawhub 搜索 + GitHub URL -->
+        <div v-if="skillTab==='install'">
+          <div class="mgr-add-title">{{ t('skill.search.title') }}</div>
+          <div class="skill-search-row">
+            <input v-model="skillQuery" :placeholder="t('skill.search.ph')" @keydown.enter="searchSkill">
+            <button class="approve" :disabled="skillSearching" @click="searchSkill">{{ skillSearching ? t('skill.searching') : t('skill.search.btn') }}</button>
+          </div>
+          <div class="mgr-list">
+            <div v-if="skillSearched && !skillResults.length" class="empty">{{ t('skill.noresult') }}</div>
+            <div v-for="r in skillResults" :key="r.remoteRef" class="mgr-item">
+              <div class="mgr-item-main">
+                <div class="mgr-name">{{ r.name }} <span class="mgr-meta">★{{ r.stars }} · {{ r.author }}</span></div>
+                <div class="mgr-detail">{{ r.description }}</div>
+              </div>
+              <button class="approve" :disabled="skillInstalling" @click="installSource(r)">{{ t('mgr.add') }}</button>
+            </div>
+          </div>
+          <div class="mgr-add">
+            <div class="mgr-add-title">{{ t('skill.add') }}</div>
+            <input v-model="skillForm.src" :placeholder="t('skill.src')">
+            <button class="approve" :disabled="skillInstalling" @click="addSkill">{{ skillInstalling ? t('skill.installing') : t('mgr.add') }}</button>
+          </div>
+          <div v-if="skillMsg" class="mgr-msg" :class="{ err: skillErr }">{{ skillMsg }}</div>
+        </div>
+
+        <!-- 已安装 tab -->
+        <div v-else class="mgr-list">
+          <div v-if="!skillList.length" class="empty">{{ t('mgr.none') }}</div>
+          <div v-for="s in skillList" :key="s.name" class="mgr-item">
+            <div class="mgr-item-main">
+              <div class="mgr-name">{{ s.name }}<span class="mgr-tag" v-if="s.builtin">{{ t('skill.builtin') }}</span></div>
+              <div class="mgr-detail">{{ s.description }}</div>
+            </div>
+            <button v-if="!s.builtin" class="mgr-del" @click="deleteSkill(s.name)">{{ t('mgr.delete') }}</button>
+          </div>
+        </div>
+        </div><!-- /mgr-body -->
+
+        <div class="review-actions">
+          <button @click="skillShow=false">{{ t('mgr.close') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 顶部临时提示(压缩完成等) -->
+    <div v-if="toast" class="toast">{{ toast }}</div>
+  </div>
+
+  <script src="https://unpkg.com/xterm@5.3.0/lib/xterm.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
