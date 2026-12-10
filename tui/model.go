@@ -893,8 +893,8 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		m.input.Focus()
 	}
 
-	// 每次启动的欢迎语。
-	m.appendChat("System", T("welcome"))
+	// 每次启动的顶部欢迎横幅（像素风 Axon 徽标 + AXON ASCII 艺术字 + 快速开始/会话速览）。
+	m.openWelcomeBanner()
 
 	// 清理掉的孤儿会话如实报一行(只在真删了东西时吭声)。把删掉的 workspace 路径列出来 ——
 	// 删的是不可逆的历史,用户至少要能看见删的是哪些。
@@ -1001,6 +1001,7 @@ func (m *model) applyMode(mode agent.AgentMode) {
 		return
 	}
 	m.mode = mode
+	m.invalidateBanner()
 	msg := modeNotification(mode, m.activeModelRole)
 	m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
 	m.appendChat("assistant", msg)
@@ -1013,7 +1014,8 @@ func (m *model) applyMode(mode agent.AgentMode) {
 // applyLang 切换界面语言并广播给 web。终端 /lang 弹窗与 web 语言下拉共用此入口。
 func (m *model) applyLang(picked Lang) {
 	SetLang(picked)
-	m.refreshViewport() // 右栏 / palette 的 desc 等都要按新语言重画
+	m.invalidateBanner()
+	m.refreshViewport() // 顶部横幅 / palette 的 desc 等都要按新语言重画
 	m.broadcast(web.Event{Kind: "lang", Text: string(picked)})
 	name := "中文"
 	if picked == LangEN {
@@ -3510,6 +3512,19 @@ func (m *model) appendChat(role, text string) {
 	m.refreshViewport()
 }
 
+// openWelcomeBanner 向聊天区插入顶部欢迎横幅段并刷新视口。
+func (m *model) openWelcomeBanner() {
+	m.chatContent.Open(kindBanner, "AxonCode")
+	m.refreshViewport()
+}
+
+// invalidateBanner 在语言/模型/模式/沙箱变化时仅清空横幅段缓存，让横幅实时同步当前会话状态。
+func (m *model) invalidateBanner() {
+	if m.chatContent != nil {
+		m.chatContent.InvalidateKind(kindBanner)
+	}
+}
+
 // rebuildChatFromHistory 把完整 []ChatMessage 按"显示块"粒度写入 chatLog。
 //
 // **为什么不返回一个大字符串再 Open 一次**:chatLog.trim 是按 segment 粒度丢最旧段的,
@@ -3752,6 +3767,7 @@ func (m *model) activateDockerSandbox(image string) {
 		mm.Sandbox = string(tools.SandboxDocker)
 		mm.SandboxDockerImage = image
 	})
+	m.invalidateBanner()
 	m.appendChat("assistant", fmt.Sprintf(T("sandbox.switched_docker"), image))
 	m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.SandboxDocker)})
 }
@@ -3927,11 +3943,13 @@ func (m *model) applySandboxMode(mode tools.SandboxMode) tea.Cmd {
 	case tools.SandboxOff:
 		tools.SetSandboxMode(tools.SandboxOff)
 		metaUpdate(func(mm *meta) { mm.Sandbox = string(tools.SandboxOff) })
+		m.invalidateBanner()
 		m.appendChat("assistant", T("sandbox.switched_off"))
 		m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.SandboxOff)})
 	case tools.SandboxNative:
 		tools.SetSandboxMode(tools.SandboxNative)
 		metaUpdate(func(mm *meta) { mm.Sandbox = string(tools.SandboxNative) })
+		m.invalidateBanner()
 		if tools.NativeIsolationActive() {
 			m.appendChat("assistant", T("sandbox.switched_native_os"))
 		} else {
@@ -4003,6 +4021,7 @@ func (m *model) applyModelPin(arg string) {
 		m.modelPin = "auto"
 		// auto 起手走 flash,状态区先反映 flash;下一轮按 ModelSwitchMsg 再校正。
 		m.setActiveModel(tools.RoleFlash)
+		m.invalidateBanner()
 		msg := T("model.unlocked")
 		m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
 		m.appendChat("assistant", msg)
@@ -4012,6 +4031,7 @@ func (m *model) applyModelPin(arg string) {
 	case tools.RoleFlash, tools.RolePro:
 		m.modelPin = arg
 		m.setActiveModel(arg) // 状态区即时切到锁定的模型
+		m.invalidateBanner()
 		m.appendModelLockPair(arg)
 	default:
 		return
@@ -4519,6 +4539,9 @@ func (m *model) renderChatBaseContent(w int) string {
 	// Update 工具的 ~~~diff ... ~~~ 块单独走 colorizeDiffBlock 染色,fence 行不显示,
 	// `-` 行染红、`+` 行染绿、"... (N more lines)" 染暗 —— 跟 markdown diff 渲染观感一致。
 	content := m.chatContent.Render(w, func(raw, kind string, width int) string {
+		if kind == kindBanner {
+			return m.renderWelcomeBanner(width)
+		}
 		return renderChatSegment(raw, kind, width, m.renderMarkdown)
 	})
 

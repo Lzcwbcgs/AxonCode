@@ -18,6 +18,7 @@ const (
 	kindTools     = "tools"
 	kindSystem    = "system"
 	kindThinking  = "thinking" // 模型 reasoning_content,次级暗显(/thinking 开关)
+	kindBanner    = "banner"   // 顶部启动欢迎横幅（像素风 Axon logo + AXON ASCII 艺术字 + 会话速览）
 )
 
 // chatSegment 是 chatLog 的一格。
@@ -131,6 +132,17 @@ func (cl *chatLog) InvalidateRender() {
 	for _, s := range cl.segments {
 		s.ansi = ""
 		s.ansiWidth = 0
+	}
+}
+
+// InvalidateKind 仅清空指定 kind 段的 ANSI 缓存（例如语言/模型/模式切换后重绘顶部横幅），
+// 避免触发整段历史 markdown 重新渲染。
+func (cl *chatLog) InvalidateKind(kind string) {
+	for _, s := range cl.segments {
+		if s.kind == kind {
+			s.ansi = ""
+			s.ansiWidth = 0
+		}
 	}
 }
 

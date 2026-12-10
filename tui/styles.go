@@ -54,6 +54,24 @@ var (
 	spinnerColor color.Color = lipgloss.Color("173")
 	cursorColor  color.Color = lipgloss.Color("173")
 
+	// 顶部欢迎横幅色板（像素风 Axon 徽标 + AXON ASCII 艺术字 + 圆角外框，暗/亮双档自适应）
+	bannerBorderColor color.Color = lipgloss.Color("173") // 暖陶土外框
+	bannerSpriteSpark color.Color = lipgloss.Color("159") // 冰青高光（突触触角尖端 / 眼睛上沿）
+	bannerSpriteCyan  color.Color = lipgloss.Color("110") // 石板青（突触天线 / 眼睛下沿 / 胸口核心）
+	bannerSpriteLight color.Color = lipgloss.Color("216") // 蜜桃珊瑚高光（像素顶面 / 手臂受光）
+	bannerSpriteBody  color.Color = lipgloss.Color("173") // 品牌陶土主体
+	bannerSpriteDark  color.Color = lipgloss.Color("131") // 深赭石阴影（下身与双足）
+	bannerSpriteVisor color.Color = lipgloss.Color("234") // 深曜石面罩底色
+	bannerArtShadow   color.Color = lipgloss.Color("240") // ASCII 艺术字立体描边阴影
+	bannerArtGradient             = [6]color.Color{
+		lipgloss.Color("216"),
+		lipgloss.Color("209"),
+		lipgloss.Color("173"),
+		lipgloss.Color("173"),
+		lipgloss.Color("167"),
+		lipgloss.Color("131"),
+	}
+
 	// 预构造复用的基础样式（由 rebuildStyles 随主题刷新）
 	dividerStyle     = lipgloss.NewStyle().Foreground(borderColor)
 	inputPromptStyle = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
@@ -117,6 +135,23 @@ func applyTheme(dark bool) bool {
 
 		spinnerColor = lipgloss.Color("173")
 		cursorColor = lipgloss.Color("173")
+
+		bannerBorderColor = lipgloss.Color("173")
+		bannerSpriteSpark = lipgloss.Color("159")
+		bannerSpriteCyan = lipgloss.Color("110")
+		bannerSpriteLight = lipgloss.Color("216")
+		bannerSpriteBody = lipgloss.Color("173")
+		bannerSpriteDark = lipgloss.Color("131")
+		bannerSpriteVisor = lipgloss.Color("234")
+		bannerArtShadow = lipgloss.Color("240")
+		bannerArtGradient = [6]color.Color{
+			lipgloss.Color("216"),
+			lipgloss.Color("209"),
+			lipgloss.Color("173"),
+			lipgloss.Color("173"),
+			lipgloss.Color("167"),
+			lipgloss.Color("131"),
+		}
 	} else {
 		// 亮色档：整体前景压深、表面用浅灰、语义色切换高对比深调，确保白底清晰舒适。
 		strongFgColor = lipgloss.Color("234")
@@ -152,6 +187,23 @@ func applyTheme(dark bool) bool {
 
 		spinnerColor = lipgloss.Color("166")
 		cursorColor = lipgloss.Color("166")
+
+		bannerBorderColor = lipgloss.Color("166")
+		bannerSpriteSpark = lipgloss.Color("39")
+		bannerSpriteCyan = lipgloss.Color("25")
+		bannerSpriteLight = lipgloss.Color("208")
+		bannerSpriteBody = lipgloss.Color("166")
+		bannerSpriteDark = lipgloss.Color("130")
+		bannerSpriteVisor = lipgloss.Color("236")
+		bannerArtShadow = lipgloss.Color("249")
+		bannerArtGradient = [6]color.Color{
+			lipgloss.Color("208"),
+			lipgloss.Color("172"),
+			lipgloss.Color("166"),
+			lipgloss.Color("166"),
+			lipgloss.Color("130"),
+			lipgloss.Color("130"),
+		}
 	}
 	rebuildStyles()
 	return true

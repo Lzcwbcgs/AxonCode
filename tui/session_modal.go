@@ -75,6 +75,7 @@ func (m *model) startNewConversation() {
 	// 新对话视作一次"启动":刷新 AGENTS.md 快照,让新会话用上最新偏好。
 	agent.RefreshPreferences(m.workspace)
 	m.loadCurrentConversation()
+	m.openWelcomeBanner()
 	m.appendChat("System", T("session.new"))
 }
 

@@ -510,6 +510,7 @@ func (m *model) submitSetup() tea.Cmd {
 	m.setupInput.Blur()
 	m.input.Focus()
 	m.refreshSetupProviders() // 新建/改名的槽下次打开 /config 就在列表里
+	m.invalidateBanner()
 
 	path, _ := config.Path()
 	// 反斜杠转义已在 renderMarkdown 渲染层统一处理(见 backslashSentinel),这里不必再包反引号。
@@ -609,6 +610,7 @@ func (m *model) applyProvider(name string) tea.Cmd {
 	m.visionByModel = loadVisionCaps(m.models)
 	// 窗口也可能变了:单次 Write 上限随窗口自适应,重算注入(见 agent.WriteContentLimitFor)。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(m.models))
+	m.invalidateBanner()
 	m.appendChat("System", fmt.Sprintf(T("provider.switched"), name, m.models.Flash.Model, m.models.Pro.Model))
 	m.refreshViewport()
 	// /provider 切供应商后同步 Web 面板模型名(Hub 快照的 Models 只在启动时设过一次,

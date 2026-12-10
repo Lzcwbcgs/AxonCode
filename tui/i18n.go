@@ -828,4 +828,46 @@ var translations = map[string]map[Lang]string{
 		LangZH: "欢迎使用 **AxonCode**,输入 `/help` 查看命令与快捷键。",
 		LangEN: "Welcome to **AxonCode** — type `/help` for commands and shortcuts.",
 	},
+
+	// === 顶部欢迎横幅 ===
+	"banner.subtitle": {
+		LangZH: "终端编程 Agent · 代码图谱 · 本地 OCR",
+		LangEN: "Terminal Coding Agent · CodeGraph · OCR",
+	},
+	"banner.section.tips": {
+		LangZH: "快速开始",
+		LangEN: "Quick start",
+	},
+	"banner.section.session": {
+		LangZH: "当前会话",
+		LangEN: "Session",
+	},
+	"banner.tip.help": {
+		LangZH: "查看命令与快捷键",
+		LangEN: "commands & shortcuts",
+	},
+	"banner.tip.model": {
+		LangZH: "切换 auto / flash / pro",
+		LangEN: "switch auto / flash / pro",
+	},
+	"banner.tip.mention": {
+		LangZH: "引用工作区文件",
+		LangEN: "attach workspace files",
+	},
+	"banner.label.model": {
+		LangZH: "模型",
+		LangEN: "Model",
+	},
+	"banner.label.dir": {
+		LangZH: "目录",
+		LangEN: "Dir",
+	},
+	"banner.label.mode": {
+		LangZH: "模式",
+		LangEN: "Mode",
+	},
+	"banner.hint.compact": {
+		LangZH: "/help 命令 · /model 切模型 · @ 引用文件 · Ctrl+B 状态栏",
+		LangEN: "/help commands · /model switch · @ files · Ctrl+B status",
+	},
 }

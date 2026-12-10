@@ -43,7 +43,7 @@ func buildRichSampleModel(w, h int) model {
 	wm, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	m = wm.(model)
 
-	m.chatContent.Open(kindSystem, T("welcome"))
+	m.chatContent.Open(kindBanner, "AxonCode")
 	m.chatContent.Open(kindUser, "请帮我检查 view.go 的布局并优化底部状态栏显示")
 	m.chatContent.Open(kindThinking, "需要检查 frameMetrics 与状态栏的响应式折算。")
 	m.chatContent.Open(kindTools, "Read (tui/view.go)\nUpdate (tui/view.go)\n\n~~~diff\n 147 - rightW = rightPanelWidth\n 147 + statusH = m.statusBarHeight()\n~~~\n")
