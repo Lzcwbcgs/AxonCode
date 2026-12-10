@@ -23,7 +23,7 @@ func (m *model) openSessionListModal() {
 	m.sessionConvs = m.session.ListConversations()
 	m.sessionListIdx = 0
 	for i, c := range m.sessionConvs {
-		if c.Active {
+		if c.Active && !m.pendingNewConv {
 			m.sessionListIdx = i
 			break
 		}
@@ -44,7 +44,7 @@ func (m *model) submitSessionSwitch() {
 		return
 	}
 	target := m.sessionConvs[m.sessionListIdx]
-	if target.Active {
+	if target.Active && !m.pendingNewConv {
 		return
 	}
 	if err := m.session.SwitchConversation(target.ID); err != nil {
@@ -68,6 +68,18 @@ func (m *model) startNewConversation() {
 	if m.session == nil {
 		return
 	}
+	// 若当前本来就是启动后的待建空白新会话，无需再落盘一个空目录，直接重置视图即可。
+	if m.pendingNewConv {
+		m.history = nil
+		m.summary = ""
+		m.plan = nil
+		m.planKind = ""
+		m.lastUsage = nil
+		m.chatContent.Reset()
+		m.openWelcomeBanner()
+		m.appendChat("System", T("session.new"))
+		return
+	}
 	if _, err := m.session.NewConversation(); err != nil {
 		m.appendChat("System", "新建对话失败:"+err.Error())
 		return
@@ -82,10 +94,12 @@ func (m *model) startNewConversation() {
 // loadCurrentConversation 把 session 当前对话(convDir 指向的)载入内存并重画对话区。
 // 复位 history/summary/plan,再按 history.gob 重建。镜像启动加载逻辑(含老 gob 的 system/摘要兼容)。
 func (m *model) loadCurrentConversation() {
+	m.pendingNewConv = false
 	m.history = nil
 	m.summary = ""
 	m.plan = nil
 	m.planKind = ""
+	m.lastUsage = nil
 	m.pendingUserText = ""
 	// 切会话:影子档位归零;代数 +1 让另一会话在飞的影子结果 gen 失配被丢弃(不串台存错会话)。
 	m.shadowDonePct = 0
@@ -95,6 +109,14 @@ func (m *model) loadCurrentConversation() {
 		m.workingMode = agent.NormalizeWorkingMode(m.session.LoadWorkingMode()) // 切会话同步工作模式
 		m.restoreModelPin(m.session.LoadModelPin())                             // 切会话同步 /model 锁定(issue #43)
 		m.summary = m.session.LoadSummary()
+		if u := m.session.LoadUsage(); u != nil {
+			m.lastUsage = &agent.UsageInfo{
+				PromptTokens:          u.PromptTokens,
+				CompletionTokens:      u.CompletionTokens,
+				PromptCacheHitTokens:  u.PromptCacheHitTokens,
+				PromptCacheMissTokens: u.PromptCacheMissTokens,
+			}
+		}
 		var gobHistory []agent.ChatMessage
 		if err := m.session.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {
 			if gobHistory[0].Role == "system" {
@@ -224,7 +246,7 @@ func (m model) sessionListModalBlock() string {
 		}
 		date := c.LastSeenAt.Format("01-02 15:04")
 		tagSlot := strings.Repeat(" ", tagW)
-		if c.Active {
+		if c.Active && !m.pendingNewConv {
 			tagSlot = tagStr
 		}
 		// 右侧固定区 = 日期(定宽)+ 标记槽(定宽);标题按显示宽度截断填左侧,整行 pad 到 innerW。

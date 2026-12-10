@@ -290,6 +290,10 @@ type model struct {
 	// 写时机:user enter 后 + assistant 流结束(StreamDoneMsg)时各 append 一行。
 	// Memory 工具通过 tools.SetMemorySession 拿到同一句柄,扫 jsonl 命中关键词。
 	session *session.Manager
+	// pendingNewConv 为 true 表示启动时检测到磁盘上已有历史会话，但本轮以“干净新会话”起手
+	// （对齐 Claude Code / Kimi Code 体验，不在启动屏倾倒旧记录）；首次发送消息时才懒创建
+	// 新会话目录（避免反复开/关产生空会话），之前会话完整保留在 /sessions 中随时可恢复。
+	pendingNewConv bool
 
 	// skill 系统:启动时扫 ~/.axoncode/skills/ + session.SkillsDir() 两个目录的 SKILL.md。
 	//   - skillLoader 注入 tools.LoadSkill,LLM 调工具时按名取正文
@@ -754,130 +758,20 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		inputHistoryIndex: -1,
 	}
 
-	// 恢复本会话的工作模式(空 = 默认 kp)与 /model 锁定(子会话级,issue #43)。
+	// 启动以干净新对话起手（对标 Claude Code / Kimi Code）：
+	// 不再自动把历史记录或冗余的 "当前模式: auto, 模型: ..." 倾倒在欢迎横幅上方。
+	// 若当前会话目录已有历史 history.gob，仅顺手为缺标题的老会话补齐标题，并标记 pendingNewConv=true，
+	// 待用户首次发送消息时再懒新建会话目录，旧会话完整保留在 /sessions 中随时可切回。
+	m.restoreModelPin("")
 	if sess != nil {
-		m.workingMode = agent.NormalizeWorkingMode(sess.LoadWorkingMode())
-		m.restoreModelPin(sess.LoadModelPin())
-	} else {
-		// 无会话(创建失败)也要过一遍:全局默认同样该生效,且「模型已配置」的校验只有
-		// restoreModelPin 里那一份,别在上面的结构体字面量里再抄一遍。
-		m.restoreModelPin("")
-	}
-
-	// 回填上轮 token 用量,Usage section 启动后立刻显示真实数字而非 "—"。
-	if sess != nil {
-		if u := sess.LoadUsage(); u != nil {
-			m.lastUsage = &agent.UsageInfo{
-				PromptTokens:          u.PromptTokens,
-				CompletionTokens:      u.CompletionTokens,
-				PromptCacheHitTokens:  u.PromptCacheHitTokens,
-				PromptCacheMissTokens: u.PromptCacheMissTokens,
-			}
-		}
-	}
-
-	// 恢复会话历史:优先尝试二进制 gob 文件(含 tool_calls/tool_results/reasoning),
-	// 失败时回退 JSONL 文本恢复(仅 user/assistant content)。
-	if sess != nil {
-		// 摘要是内存态,每轮注入 system prompt 尾部;不再作为 history 消息。
-		m.summary = sess.LoadSummary()
-
-		var gobOK bool
 		var gobHistory []agent.ChatMessage
 		if err := sess.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {
-			gobOK = true
-			// system prompt 不再存进 history(每轮由 BuildSystemPrompt 现建,确保 skill/摘要
-			// 变化即时生效)。剥掉旧 gob 里残留的首条 system。
-			if len(gobHistory) > 0 && gobHistory[0].Role == "system" {
-				gobHistory = gobHistory[1:]
-			}
-			// 兼容旧格式:摘要曾作为首条 "## 会话摘要" assistant 消息存在,迁移进 m.summary。
-			if len(gobHistory) > 0 && gobHistory[0].Role == "assistant" &&
-				strings.HasPrefix(gobHistory[0].Content, "## 会话摘要") {
-				if m.summary == "" {
-					m.summary = strings.TrimPrefix(gobHistory[0].Content, "## 会话摘要\n")
-				}
-				gobHistory = gobHistory[1:]
-			}
-			// 落盘的历史可能带着"内容为空"的消息(进程被杀 / 写一半 / 旧版本 bug)。
-			// 不修的话这个会话每轮都会被服务端以 `content` is not set 打回,除了删会话没别的出路。
-			var rep agent.HistoryRepair
-			gobHistory, rep = agent.RepairHistory(gobHistory)
-			m.history = gobHistory
-			rebuildChatFromHistory(m.chatContent, gobHistory)
-			if rep.Any() {
-				// 说一声:这是对用户数据的就地改动,静默做掉不合适。
-				// 必须排在 rebuildChatFromHistory 之后 —— 插在前面会显示在整段历史上方,
-				// 看起来像"这事发生在对话开始之前"。
-				m.appendChat("System", fmt.Sprintf("检测到历史记录有损坏并已修复(补全 %d 条、丢弃 %d 条)—— 否则本会话会一直报 `content` is not set",
-					rep.Filled, rep.Dropped))
-			}
-			// 老对话(升级前就有 history、没 conv.json)首次进 /sessions 别显示"(未命名)":
-			// 用第一条用户消息回填标题。session 包自己解码不了 history.gob,放这儿做。
 			if sess.ConvTitle() == "" {
 				if t := firstUserText(gobHistory); t != "" {
 					sess.SetConvTitle(truncTitle(t, 40))
 				}
 			}
-		}
-
-		// 注:">1h 缓存已凉则套用影子"统一在「提交新一轮」时判断(见 applyStaleShadow)——
-		// 重启只是"产生 >1h 间隔"的一种情况,和挂机回来走同一逻辑;且不到真发请求不截断。
-
-		// 只有默认对话(= rootDir)才用 workspace 级 JSONL 兜底恢复;/new 出来的新对话没自己的
-		// history.gob 时就该是空的,不能去捞共享 JSONL 里别的对话的内容(否则新会话显示旧内容)。
-		if !gobOK && sess.OnDefaultConversation() {
-			summary := sess.LoadSummary()
-			if summary != "" {
-				// gob 失效兜底:有摘要时,从 jsonl 取固定最近若干轮接在摘要后。
-				// jsonl 是全量的,可能和摘要轻微重叠,但这是罕见兜底路径,可接受。
-				const fallbackTurns = 10
-				entries := sess.LoadRecentTurns(fallbackTurns)
-				m.summary = summary
-
-				for _, e := range entries {
-					m.history = append(m.history, agent.ChatMessage{
-						Role:    e.Role,
-						Content: e.Content,
-					})
-					kind := kindAssistant
-					if e.Role == "user" {
-						kind = kindUser
-					}
-					m.chatContent.Open(kind, e.Content)
-				}
-				if len(entries) > 0 {
-					m.chatContent.Open(kindSystem, fmt.Sprintf(T("misc.history_suffix"), len(entries)))
-				}
-			} else {
-				// 无压缩摘要:按对加载
-				const resumeTurns = 20
-				entries := sess.LoadRecentTurns(resumeTurns)
-				for _, e := range entries {
-					m.history = append(m.history, agent.ChatMessage{
-						Role:    e.Role,
-						Content: e.Content,
-					})
-					kind := kindAssistant
-					if e.Role == "user" {
-						kind = kindUser
-					}
-					m.chatContent.Open(kind, e.Content)
-				}
-				if len(entries) > 0 {
-					m.chatContent.Open(kindSystem, fmt.Sprintf(T("misc.history_suffix"), len(entries)))
-				}
-			}
-
-			// 声明当前模式,通知 LLM 当前状态。模式始终从 auto 起步(默认全工具)。
-			// 注意:gob 恢复时跳过此步骤 — 历史已包含之前的 mode notification,
-			// 重复追加会在每次重启时累积,污染 LLM 上下文。
-			msg := modeNotification(m.mode, m.activeModelRole)
-			m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
-			m.appendChat("assistant", msg)
-			if m.session != nil {
-				_ = m.session.Append("assistant", msg)
-			}
+			m.pendingNewConv = true
 		}
 	}
 
@@ -1005,7 +899,7 @@ func (m *model) applyMode(mode agent.AgentMode) {
 	msg := modeNotification(mode, m.activeModelRole)
 	m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
 	m.appendChat("assistant", msg)
-	if m.session != nil {
+	if m.session != nil && !m.pendingNewConv {
 		_ = m.session.Append("assistant", msg)
 	}
 	m.broadcast(web.Event{Kind: "mode", Text: string(mode)})
@@ -1078,7 +972,7 @@ func (m model) broadcastSessions() {
 		if title == "" {
 			title = T("session.untitled")
 		}
-		out = append(out, web.SessionInfo{ID: c.ID, Title: title, Active: c.Active})
+		out = append(out, web.SessionInfo{ID: c.ID, Title: title, Active: c.Active && !m.pendingNewConv})
 	}
 	m.broadcast(web.Event{Kind: "sessions", Sessions: out})
 }
@@ -1214,6 +1108,17 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	if matches := filterSlashCommands(input); len(matches) > 0 {
 		cmd := m.handleSlashCommand(matches[0].name)
 		return m, cmd
+	}
+
+	// 懒创建新会话：启动时为了保留旧对话且避免开/关产生空目录，暂未落盘新目录；
+	// 在用户真正发出首条消息时才新建会话并同步当前工作模式与模型锁定。
+	if m.pendingNewConv && m.session != nil {
+		if _, err := m.session.NewConversation(); err == nil {
+			m.session.SaveWorkingMode(string(m.workingMode))
+			m.session.SaveModelPin(m.modelPin)
+			m.broadcastSessions()
+		}
+		m.pendingNewConv = false
 	}
 
 	// 距上次请求 > 1h → 缓存大概率已凉,套用会话中预存的影子 checkpoint,缩小这轮的冷 prefill。
@@ -3872,7 +3777,7 @@ func workingModeIndex(mode agent.WorkingMode) int {
 // 终端命令 / 弹窗 / web 按钮共用此入口,故两边状态对齐。
 func (m *model) applyWorkingMode(mode agent.WorkingMode) {
 	m.workingMode = mode
-	if m.session != nil {
+	if m.session != nil && !m.pendingNewConv {
 		m.session.SaveWorkingMode(string(mode))
 	}
 	m.appendChat("assistant", fmt.Sprintf(T("workingmode.switched"), mode))
@@ -4025,7 +3930,7 @@ func (m *model) applyModelPin(arg string) {
 		msg := T("model.unlocked")
 		m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
 		m.appendChat("assistant", msg)
-		if m.session != nil {
+		if m.session != nil && !m.pendingNewConv {
 			_ = m.session.Append("assistant", msg)
 		}
 	case tools.RoleFlash, tools.RolePro:
@@ -4037,8 +3942,8 @@ func (m *model) applyModelPin(arg string) {
 		return
 	}
 	// 持久化到**当前子会话**的 state.json(issue #43:/new 各记各的,/sessions 切换时恢复)。
-	// auto 也写,覆盖旧的 flash/pro 锁定。
-	if m.session != nil {
+	// auto 也写,覆盖旧的 flash/pro 锁定。pendingNewConv 期间等首条消息建好新会话后再落盘。
+	if m.session != nil && !m.pendingNewConv {
 		m.session.SaveModelPin(m.modelPin)
 	}
 	// 再记进 meta.json 当全局默认,供之后新开的会话起手用(restoreModelPin 的空 pin 回落)。
@@ -4097,7 +4002,7 @@ func (m *model) appendModelLockPair(role string) {
 	)
 	m.appendChat("user", userMsg)
 	m.appendChat("assistant", botMsg)
-	if m.session != nil {
+	if m.session != nil && !m.pendingNewConv {
 		_ = m.session.Append("user", userMsg)
 		_ = m.session.Append("assistant", botMsg)
 	}
