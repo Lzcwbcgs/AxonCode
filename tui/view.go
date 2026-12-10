@@ -22,19 +22,21 @@ func (m model) wrapView(content string) tea.View {
 
 // frameMetrics 是整帧单列全宽布局的唯一几何真相源（View / layout / 光标 / 鼠标命中 / palette 共用）。
 //
-// 纵向结构（从上到下，总行精确等于 m.height）：
+// 纵向结构（Claude Code 风格动态流式定位：启动/内容少时输入框紧贴内容下方，随对话增长自然下推并停靠底边）：
 //
-//	[0, bodyH)                       聊天视口（chatW 列）+ 右侧轻量滚动条（1 列）
-//	activityY                        活动状态行（spinner / 耗时 / 完成摘要）
+//	[0, bodyH)                       聊天视口可见内容（chatW 列）+ 右侧轻量滚动条（1 列）
+//	activityY                        活动状态行（空闲时兼作 1 行呼吸间距；运行时显示 spinner / 耗时 / 完成摘要）
 //	[queuedY, queuedY+queuedH)       排队待发送消息（仅 len(queuedInput)>0 时占行）
 //	inputTopBarY                     输入框上细线 ─（高终端时 1 行）
 //	[inputTextY, inputTextY+3)       输入框 textarea（固定 3 行，左 ❯ gutter 2 列）
 //	inputBotBarY                     输入框下细线 ─（高终端时 1 行）
-//	[statusBarY, statusBarY+statusH) 底部状态栏（0 / 1 / 2 行，Ctrl+B 或 /status 显隐）
+//	[statusBarY, statusBarY+statusH) 状态栏（0 / 1 / 2 行，跟随输入框下方，Ctrl+B 或 /status 显隐）
+//	[statusBarY+statusH, m.height)   未占满时的底部留白（随对话增长自动收缩至 0）
 type frameMetrics struct {
 	chatW        int
-	vpH          int
-	bodyH        int
+	vpH          int // 聊天视口最大可滚动高度（不含排队区），供 viewport.SetHeight 与 layout() 使用
+	maxBodyH     int // 扣掉排队区后聊天区最大允许高度
+	bodyH        int // 本帧聊天区实际占用行数（内容少时紧贴内容，满屏后等于 maxBodyH）
 	queuedH      int
 	queuedLines  []string
 	showRules    bool
@@ -87,9 +89,17 @@ func (m model) metrics() frameMetrics {
 	}
 	queuedH := len(queuedLines)
 
-	bodyH := vpH - queuedH
-	if bodyH < 1 {
-		bodyH = 1
+	maxBodyH := vpH - queuedH
+	if maxBodyH < 1 {
+		maxBodyH = 1
+	}
+
+	// 动态流式定位（Claude Code 风格）：内容不足一屏时，输入框与状态栏紧跟内容下方；
+	// 内容增长到 maxBodyH 及以上时，自然停靠到底部并由 chatViewport 接管滚动。
+	// 当 TotalLineCount()==0（尚未渲染内容）时维持 maxBodyH 作为兜底高度。
+	bodyH := maxBodyH
+	if contentLines := m.chatViewport.TotalLineCount(); contentLines > 0 && contentLines < maxBodyH {
+		bodyH = contentLines
 	}
 
 	activityY := bodyH
@@ -108,6 +118,7 @@ func (m model) metrics() frameMetrics {
 	return frameMetrics{
 		chatW:        chatW,
 		vpH:          vpH,
+		maxBodyH:     maxBodyH,
 		bodyH:        bodyH,
 		queuedH:      queuedH,
 		queuedLines:  queuedLines,
@@ -138,11 +149,16 @@ func (m model) View() tea.View {
 	// === 1. 聊天区（全宽 chatW × bodyH）+ 右侧轻量 1 列滚动条 ===
 	chatPadded := padLinesToWidth(m.chatViewport.View(), mtr.chatW)
 	chatLines := strings.Split(chatPadded, "\n")
+	// 内容不足一屏时 viewport.View() 会在末尾补齐空行至 vpH；先剥掉视口末尾补白，
+	// 让动态布局紧贴真实内容，满屏溢出（或排队区压缩）时再保留尾部最新输出。
+	if vis := m.chatViewport.TotalLineCount() - m.chatViewport.YOffset(); vis >= 0 && vis < len(chatLines) {
+		chatLines = chatLines[:vis]
+	}
 	for len(chatLines) < mtr.bodyH {
 		chatLines = append(chatLines, strings.Repeat(" ", mtr.chatW))
 	}
 	if len(chatLines) > mtr.bodyH {
-		// 仅当排队区压缩了 bodyH 时才会溢出：保留尾部最新流式输出。
+		// 仅当排队区压缩了满屏 bodyH 时才会溢出：保留尾部最新流式输出。
 		chatLines = chatLines[len(chatLines)-mtr.bodyH:]
 	}
 	sbDivs := m.scrollbarDividers(mtr.bodyH)
@@ -176,9 +192,17 @@ func (m model) View() tea.View {
 		rows = append(rows, m.inputRuleLine(m.width))
 	}
 
-	// === 5. 底部科学状态栏（0 / 1 / 2 行，无 AxonCode logo）===
+	// === 5. 科学状态栏（0 / 1 / 2 行，紧随输入框下方）===
 	if mtr.statusBarH > 0 {
 		rows = append(rows, m.renderStatusBar(m.width, mtr.statusBarH)...)
+	}
+
+	// 动态布局未占满整屏时补齐底部留白，使整帧在进 normalizeFrame 前即精确等于 width × height。
+	if len(rows) < m.height {
+		blankRow := strings.Repeat(" ", m.width)
+		for len(rows) < m.height {
+			rows = append(rows, blankRow)
+		}
 	}
 
 	mainUI := normalizeFrame(strings.Join(rows, "\n"), m.width, m.height)
@@ -208,9 +232,33 @@ func (m model) View() tea.View {
 		mainUI = overlayAt(mainUI, hint, x, y)
 	}
 
-	// === 7. 命令 palette / @ 文件提及选择器（贴在输入框上细线正上方，带窗口滚动）===
-	availAbove := mtr.inputTopBarY
-	if matches := filterSlashCommands(m.input.Value()); len(matches) > 0 && !m.showSetup && availAbove > 0 {
+	// === 7. 命令 palette / @ 文件提及选择器（随输入框位置自适应展开方向）===
+	// 当输入框悬浮在上半屏（状态栏下方有 >= 4 行空闲留白）时，菜单向输入框下方展开，不遮挡顶部横幅与消息；
+	// 当输入框接近或停靠在底部时，菜单向输入框上细线正上方展开。
+	placePalette := func(maxVis int, renderFn func(maxRows int) string) {
+		belowStart := mtr.inputBotBarY + 1
+		availBelow := m.height - belowStart
+		freeBelow := m.height - (mtr.statusBarY + mtr.statusBarH)
+		if freeBelow >= 4 && availBelow >= 3 {
+			maxRows := min(maxVis+1, availBelow)
+			palette := renderFn(maxRows)
+			mainUI = overlayAt(mainUI, palette, 0, belowStart)
+			return
+		}
+		availAbove := mtr.inputTopBarY
+		if availAbove <= 0 {
+			return
+		}
+		maxRows := min(maxVis+1, availAbove)
+		palette := renderFn(maxRows)
+		palH := strings.Count(palette, "\n") + 1
+		startY := mtr.inputTopBarY - palH
+		if startY < 0 {
+			startY = 0
+		}
+		mainUI = overlayAt(mainUI, palette, 0, startY)
+	}
+	if matches := filterSlashCommands(m.input.Value()); len(matches) > 0 && !m.showSetup {
 		idx := m.commandPaletteIdx
 		if idx >= len(matches) {
 			idx = len(matches) - 1
@@ -218,15 +266,10 @@ func (m model) View() tea.View {
 		if idx < 0 {
 			idx = 0
 		}
-		maxRows := min(commandPaletteMaxVisible+1, availAbove)
-		palette := renderCommandPaletteMax(matches, idx, m.width, maxRows)
-		palH := strings.Count(palette, "\n") + 1
-		startY := mtr.inputTopBarY - palH
-		if startY < 0 {
-			startY = 0
-		}
-		mainUI = overlayAt(mainUI, palette, 0, startY)
-	} else if _, _, query, active := fileMentionContext(m.input.Value(), m.input.Line(), m.input.Column()); active && len(m.fileMentionCache) > 0 && !m.showSetup && availAbove > 0 {
+		placePalette(commandPaletteMaxVisible, func(maxRows int) string {
+			return renderCommandPaletteMax(matches, idx, m.width, maxRows)
+		})
+	} else if _, _, query, active := fileMentionContext(m.input.Value(), m.input.Line(), m.input.Column()); active && len(m.fileMentionCache) > 0 && !m.showSetup {
 		if matches := filterWorkspaceFiles(query, m.fileMentionCache, fileMentionMaxRows); len(matches) > 0 {
 			idx := m.fileMentionIdx
 			if idx >= len(matches) {
@@ -235,14 +278,9 @@ func (m model) View() tea.View {
 			if idx < 0 {
 				idx = 0
 			}
-			maxRows := min(fileMentionMaxRows+1, availAbove)
-			palette := renderFileMentionPaletteMax(matches, idx, m.width, maxRows)
-			palH := strings.Count(palette, "\n") + 1
-			startY := mtr.inputTopBarY - palH
-			if startY < 0 {
-				startY = 0
-			}
-			mainUI = overlayAt(mainUI, palette, 0, startY)
+			placePalette(fileMentionMaxRows, func(maxRows int) string {
+				return renderFileMentionPaletteMax(matches, idx, m.width, maxRows)
+			})
 		}
 	}
 

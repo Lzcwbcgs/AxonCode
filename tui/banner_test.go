@@ -169,6 +169,73 @@ func TestWelcomeBannerVisualGallery(t *testing.T) {
 	}
 }
 
+// TestDynamicInputPositionFlow 验证 Claude Code 风格动态流式输入框定位：
+//   - 刚启动时紧贴欢迎横幅下方（上方区域），输入 "/" 时菜单顺势向下展开不遮挡横幅
+//   - 对话增长时输入框与光标同步下移
+//   - 内容超过一屏后自然停靠在底部并显示滚动条，输入 "/" 时菜单向上展开
+func TestDynamicInputPositionFlow(t *testing.T) {
+	m := buildBannerSampleModel(100, 30)
+
+	// 1. 刚启动：仅 11 行横幅，输入框应紧贴横幅下方（而非锁死在最底端）
+	m0 := m.metrics()
+	if m0.bodyH >= m0.maxBodyH {
+		t.Fatalf("startup should float input below banner: bodyH=%d maxBodyH=%d", m0.bodyH, m0.maxBodyH)
+	}
+	if m0.inputTopBarY != m0.bodyH+1 {
+		t.Fatalf("inputTopBarY = %d, want %d (bodyH+1)", m0.inputTopBarY, m0.bodyH+1)
+	}
+	v0 := m.View()
+	if v0.Cursor == nil || v0.Cursor.Position.Y != m0.inputTextY {
+		t.Fatalf("cursor Y should track floating inputTextY=%d, got %+v", m0.inputTextY, v0.Cursor)
+	}
+
+	// 悬浮态输入 "/"：命令面板应向下展开，不覆盖顶部横幅
+	m.input.SetValue("/")
+	palView := ansi.Strip(m.View().Content)
+	palLines := strings.Split(palView, "\n")
+	if len(palLines) != 30 {
+		t.Fatalf("frame height = %d, want 30", len(palLines))
+	}
+	if !strings.Contains(palLines[0], "AxonCode v0.4.2") {
+		t.Errorf("floating palette should not cover top banner line 0: %q", palLines[0])
+	}
+	if !strings.Contains(palLines[m0.inputTextY], "❯ /") {
+		t.Errorf("input line at Y=%d should stay intact: %q", m0.inputTextY, palLines[m0.inputTextY])
+	}
+	belowBlock := strings.Join(palLines[m0.inputBotBarY+1:], "\n")
+	if !strings.Contains(belowBlock, "/plan") && !strings.Contains(belowBlock, "/auto") && !strings.Contains(belowBlock, "/help") {
+		t.Errorf("floating palette should open below input box:\n%s", belowBlock)
+	}
+	m.input.SetValue("")
+
+	// 2. 对话增长（仍未满屏）：输入框随内容自然向下移动
+	m.chatContent.Open(kindUser, "帮我看看项目结构")
+	m.chatContent.Open(kindAssistant, "好的，项目包含 agent / tui / tools 等模块。")
+	m.refreshViewport()
+	m1 := m.metrics()
+	if m1.bodyH <= m0.bodyH || m1.bodyH >= m1.maxBodyH {
+		t.Fatalf("mid-chat should slide input down between startup and docked: start=%d mid=%d max=%d",
+			m0.bodyH, m1.bodyH, m1.maxBodyH)
+	}
+	if m1.inputTopBarY <= m0.inputTopBarY {
+		t.Fatalf("inputTopBarY should advance downward: before=%d after=%d", m0.inputTopBarY, m1.inputTopBarY)
+	}
+
+	// 3. 对话超过一屏：输入框停靠到底部，状态栏紧贴屏幕底边
+	for i := 0; i < 30; i++ {
+		m.chatContent.Open(kindAssistant, "更多回复内容行")
+	}
+	m.refreshViewport()
+	m2 := m.metrics()
+	if m2.bodyH != m2.maxBodyH {
+		t.Fatalf("overflow chat should dock input at bottom: bodyH=%d maxBodyH=%d", m2.bodyH, m2.maxBodyH)
+	}
+	if m2.statusBarY+m2.statusBarH != 30 {
+		t.Fatalf("docked status bar should reach bottom row 30: statusBarY=%d statusBarH=%d",
+			m2.statusBarY, m2.statusBarH)
+	}
+}
+
 // TestCleanStartupNoHistoryOrModeSpam 验证真实启动路径 initialModel：
 // 即使磁盘上已存在旧 history.gob 与残留的 "当前模式: auto, 模型: pro" jsonl 记录，
 // 启动时也不会把旧聊天记录或重复模式提示倾倒在顶部，同时保留旧会话可在 /sessions 恢复。

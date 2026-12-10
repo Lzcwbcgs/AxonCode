@@ -1407,12 +1407,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
 			return m, nil
 		}
-		// 滚轮:按鼠标所在区域分流——输入区翻多行输入,历史区翻对话;顺便取消选区
+		// 滚轮:按鼠标所在区域分流——输入区翻多行输入,历史区翻对话;顺便取消选区。
+		// 输入框随对话高度动态浮动，按本帧 metrics 命中判断。
 		if m.selecting {
 			m.selecting = false
 		}
-		_, vpH := m.layout()
-		if msg.Y > vpH {
+		mtr := m.metrics()
+		if msg.Y >= mtr.inputTopBarY && msg.Y <= mtr.inputBotBarY {
 			// 分隔线以下=输入区。textarea 的滚动由光标驱动(视口强制跟随光标),
 			// 直接透传 MouseWheelMsg 滚不动;改成发 KeyPressMsg 上/下,让光标移动带动视口滚动,
 			// 这样粘贴长文本后也能滚到开头(实测确认)。
