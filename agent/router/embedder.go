@@ -44,7 +44,7 @@ func loadEmbedder(dir string) error {
 	if err != nil {
 		return err
 	}
-	engine, err := ort.NewEngine(filepath.Join(ortDir, ocr.ORTLibName()))
+	engine, err := ocr.OpenORTEngine(filepath.Join(ortDir, ocr.ORTLibName()))
 	if err != nil {
 		return fmt.Errorf("初始化 onnxruntime 失败: %w", err)
 	}

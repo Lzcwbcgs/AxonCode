@@ -158,7 +158,7 @@ func (o *OCR) load() {
 	}
 
 	libPath := filepath.Join(o.cacheDir, ortLibName)
-	engine, err := ort.NewEngine(libPath)
+	engine, err := OpenORTEngine(libPath)
 	if err != nil {
 		o.loadErr = fmt.Errorf("初始化 onnxruntime 失败 (%s): %w", libPath, err)
 		return
