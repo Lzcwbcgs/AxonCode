@@ -575,7 +575,8 @@ var translations = map[string]map[Lang]string{
 	"setup.provider_label":  {LangZH: "选择模型提供商 (↑/↓ 切换):", LangEN: "Choose model provider (↑/↓ to switch):"},
 	"setup.saved_section":   {LangZH: "── 已保存的自定义(选中即可修改)──", LangEN: "── Saved custom (select to edit) ──"},
 	"setup.editing_hint":    {LangZH: "(修改已保存的配置)", LangEN: "(editing saved config)"},
-	"setup.input_label":     {LangZH: "API key:", LangEN: "API key:"},
+	"setup.input_label":      {LangZH: "API key:", LangEN: "API key:"},
+	"setup.ctx_window_label": {LangZH: "上下文窗口:", LangEN: "Context window:"},
 	"setup.provider.custom": {LangZH: "其它(自定义)", LangEN: "Other (custom)"},
 	"setup.cur_provider":    {LangZH: "提供商:", LangEN: "Provider:"},
 	"setup.save_path_hint":  {LangZH: "保存在 %s", LangEN: "saved to %s"},
@@ -624,12 +625,12 @@ var translations = map[string]map[Lang]string{
 		LangEN: "✓ Deleted provider \"%s\" (removes the provider.yaml archive only; the active model.yaml is untouched)",
 	},
 	"setup.footer.step_preset": {
-		LangZH: "Enter 保存 · Esc 返回上一步 · Ctrl+C 退出",
-		LangEN: "Enter save · Esc back · Ctrl+C quit",
+		LangZH: "Tab/↑↓ 切换 · ←/→ 选上下文 · Enter 保存 · Esc 返回 · Ctrl+C 退出",
+		LangEN: "Tab/↑↓ switch · ←/→ context · Enter save · Esc back · Ctrl+C quit",
 	},
 	"setup.footer.step_custom": {
-		LangZH: "Tab/↑↓ 切换字段 · Enter 保存 · Esc 返回 · Ctrl+C 退出",
-		LangEN: "Tab/↑↓ fields · Enter save · Esc back · Ctrl+C quit",
+		LangZH: "Tab/↑↓ 切换字段 · ←/→ 选上下文 · Enter 保存 · Esc 返回 · Ctrl+C 退出",
+		LangEN: "Tab/↑↓ fields · ←/→ context · Enter save · Esc back · Ctrl+C quit",
 	},
 	"setup.error.empty": {
 		LangZH: "API key 不能为空",

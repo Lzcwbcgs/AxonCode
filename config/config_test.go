@@ -61,3 +61,42 @@ func TestDefaultContextWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestContextWindowPresetsAndParsing(t *testing.T) {
+	if len(ContextWindowPresets) != 4 {
+		t.Fatalf("expected 4 presets (128K/256K/512K/1M), got %d", len(ContextWindowPresets))
+	}
+	wantPresets := []ContextWindowPreset{
+		{Label: "128K", Tokens: 131_072},
+		{Label: "256K", Tokens: 262_144},
+		{Label: "512K", Tokens: 524_288},
+		{Label: "1M", Tokens: 1_048_576},
+	}
+	for i, wp := range wantPresets {
+		if ContextWindowPresets[i] != wp {
+			t.Errorf("preset[%d] = %+v, want %+v", i, ContextWindowPresets[i], wp)
+		}
+		if got := ParseContextWindow(wp.Label, 0); got != wp.Tokens {
+			t.Errorf("ParseContextWindow(%q) = %d, want %d", wp.Label, got, wp.Tokens)
+		}
+		if got := NearestContextWindowPresetIdx(wp.Tokens); got != i {
+			t.Errorf("NearestContextWindowPresetIdx(%d) = %d, want %d", wp.Tokens, got, i)
+		}
+		if got := FormatContextWindowLabel(wp.Tokens); got != wp.Label {
+			t.Errorf("FormatContextWindowLabel(%d) = %q, want %q", wp.Tokens, got, wp.Label)
+		}
+	}
+	// 兼容小写、纯整数与非法兜底
+	if got := ParseContextWindow(" 256k ", 0); got != 262_144 {
+		t.Errorf("ParseContextWindow(256k) = %d, want 262144", got)
+	}
+	if got := ParseContextWindow("1m", 0); got != 1_048_576 {
+		t.Errorf("ParseContextWindow(1m) = %d, want 1048576", got)
+	}
+	if got := ParseContextWindow("65536", 0); got != 65_536 {
+		t.Errorf("ParseContextWindow(65536) = %d, want 65536", got)
+	}
+	if got := ParseContextWindow("bad", CustomDefaultContextWindow); got != CustomDefaultContextWindow {
+		t.Errorf("ParseContextWindow(bad) = %d, want default %d", got, CustomDefaultContextWindow)
+	}
+}

@@ -367,3 +367,66 @@ func TestDeleteConfirmIsPerName(t *testing.T) {
 		t.Fatal("原目标也不该被删")
 	}
 }
+
+// TestSetupContextWindowSelector 验证自定义表单与预设表单中 128K/256K/512K/1M 上下文窗口选择器：
+// 左右键在最小 128K 与最大 1M 间夹紧调节、数字键直选、Pro 未单设时继承 Flash 档位。
+func TestSetupContextWindowSelector(t *testing.T) {
+	m := fillCustomFields(map[int]string{
+		fCustomName:         "my-api",
+		fCustomFlashBaseURL: "https://api.example.com/v1",
+		fCustomFlashModel:   "model-a",
+		fCustomFlashAPIKey:  "sk-test",
+	})
+
+	// 默认 128K，左移夹紧在 128K
+	if got := m.effectiveCustomCtxTokens(fCustomFlashCtxWindow); got != 131_072 {
+		t.Fatalf("default flash ctx = %d, want 131072", got)
+	}
+	m.handleCustomCtxKey(fCustomFlashCtxWindow, "left")
+	if got := m.effectiveCustomCtxTokens(fCustomFlashCtxWindow); got != 131_072 {
+		t.Fatalf("left at min should stay 128K, got %d", got)
+	}
+
+	// 右移依次经过 256K -> 512K -> 1M，再右移夹紧在 1M
+	for _, want := range []int{262_144, 524_288, 1_048_576, 1_048_576} {
+		m.handleCustomCtxKey(fCustomFlashCtxWindow, "right")
+		if got := m.effectiveCustomCtxTokens(fCustomFlashCtxWindow); got != want {
+			t.Fatalf("after right: got %d, want %d", got, want)
+		}
+	}
+
+	// Pro 未单独调节时应继承 Flash 的 1M
+	cfg, _, errMsg := m.buildCustomConfig()
+	if errMsg != "" {
+		t.Fatalf("buildCustomConfig failed: %s", errMsg)
+	}
+	if cfg.Flash.ContextWindow != 1_048_576 || cfg.Pro.ContextWindow != 1_048_576 {
+		t.Fatalf("expected flash=1M & inherited pro=1M, got flash=%d pro=%d", cfg.Flash.ContextWindow, cfg.Pro.ContextWindow)
+	}
+
+	// 数字键 "2" 直接切 Pro 为 256K
+	m.handleCustomCtxKey(fCustomProCtxWindow, "2")
+	cfg, _, errMsg = m.buildCustomConfig()
+	if errMsg != "" || cfg.Pro.ContextWindow != 262_144 {
+		t.Fatalf("expected pro=256K (262144), got %d (err=%q)", cfg.Pro.ContextWindow, errMsg)
+	}
+
+	// 渲染检查：表单文本包含全部 4 个档位标签
+	rendered := m.setupCustomFormBlock()
+	for _, lbl := range []string{"128K", "256K", "512K", "1M"} {
+		if !strings.Contains(rendered, lbl) {
+			t.Errorf("custom form missing context preset label %q:\n%s", lbl, rendered)
+		}
+	}
+
+	// 预设供应商第二步也能通过 ←/→ 调节上下文窗口
+	m.setupPresetCtxIdx = 3 // 1M
+	m.handlePresetCtxKey("left")
+	if m.setupPresetCtxIdx != 2 {
+		t.Fatalf("preset left from 1M should land on 512K (idx 2), got %d", m.setupPresetCtxIdx)
+	}
+	m.handlePresetCtxKey("1")
+	if m.setupPresetCtxIdx != 0 {
+		t.Fatalf("preset key '1' should select 128K (idx 0), got %d", m.setupPresetCtxIdx)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -78,6 +79,90 @@ const (
 	CustomDefaultMaxTokens     = 8192
 	CustomDefaultContextWindow = 131072
 )
+
+// ContextWindowPreset 描述 /config 中可选的标准上下文窗口档位。
+type ContextWindowPreset struct {
+	Label  string
+	Tokens int
+}
+
+// ContextWindowPresets 定义 /config 中可选的上下文窗口档位（最小 128K，最大 1M）。
+var ContextWindowPresets = []ContextWindowPreset{
+	{Label: "128K", Tokens: 131_072},
+	{Label: "256K", Tokens: 262_144},
+	{Label: "512K", Tokens: 524_288},
+	{Label: "1M", Tokens: 1_048_576},
+}
+
+// ParseContextWindow 解析上下文窗口字符串，支持 "128K"/"256K"/"512K"/"1M"（大小写不敏感）
+// 以及兼容旧配置的纯整数 token 数；空或非法值回退 def。
+func ParseContextWindow(s string, def int) int {
+	raw := strings.TrimSpace(strings.ToLower(s))
+	if raw == "" {
+		return def
+	}
+	if strings.HasSuffix(raw, "m") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(raw, "m")); err == nil && n > 0 {
+			return n * 1024 * 1024
+		}
+		return def
+	}
+	if strings.HasSuffix(raw, "k") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(raw, "k")); err == nil && n > 0 {
+			return n * 1024
+		}
+		return def
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+// NearestContextWindowPresetIdx 返回与 tokens 最接近的 ContextWindowPresets 下标（夹在 128K..1M）。
+func NearestContextWindowPresetIdx(tokens int) int {
+	if tokens <= 0 {
+		return 0
+	}
+	bestIdx := 0
+	bestDiff := absInt(tokens - ContextWindowPresets[0].Tokens)
+	for i := 1; i < len(ContextWindowPresets); i++ {
+		if tokens == ContextWindowPresets[i].Tokens {
+			return i
+		}
+		if d := absInt(tokens - ContextWindowPresets[i].Tokens); d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+// FormatContextWindowLabel 将 token 数格式化成人类可读档位标签（如 128K / 256K / 512K / 1M）。
+func FormatContextWindowLabel(tokens int) string {
+	for _, p := range ContextWindowPresets {
+		if tokens == p.Tokens {
+			return p.Label
+		}
+	}
+	if tokens >= 1024*1024 && tokens%(1024*1024) == 0 {
+		return fmt.Sprintf("%dM", tokens/(1024*1024))
+	}
+	if tokens >= 1024 && tokens%1024 == 0 {
+		return fmt.Sprintf("%dK", tokens/1024)
+	}
+	if tokens <= 0 {
+		return ContextWindowPresets[0].Label
+	}
+	return strconv.Itoa(tokens)
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
 
 // modelConfig 各供应商的默认 base_url 与 flash/pro 模型 id。
 // 注意:URL 只到域名(+可选 /v1),因为请求时 agent 会自行追加 "/chat/completions"

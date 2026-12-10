@@ -43,12 +43,12 @@ var setupCustomFieldDefs = []struct {
 	{"Flash", "model", "gpt-4o-mini", false},
 	{"Flash", "api_key", "sk-...", false},
 	{"Flash", "max_tokens", "8192", true},
-	{"Flash", "context_window", "131072", true},
+	{"Flash", "context_window", "128K", true},
 	{"Pro", "base_url", "https://api.openai.com/v1", false},
 	{"Pro", "model", "gpt-4o", false},
 	{"Pro", "api_key", "sk-...", false},
 	{"Pro", "max_tokens", "8192", true},
-	{"Pro", "context_window", "131072", true},
+	{"Pro", "context_window", "128K", true},
 }
 
 // newSetupCustomFields 按 setupCustomFieldDefs 创建一组空的自定义字段输入框(只留 placeholder 提示,
@@ -268,6 +268,146 @@ func (m *model) prefillCustomFields(name string) {
 	set(fCustomProCtxWindow, num(cfg.Pro.ContextWindow))
 }
 
+// isCustomCtxField 判断自定义表单字段是否为上下文窗口档位选择器。
+func isCustomCtxField(idx int) bool {
+	return idx == fCustomFlashCtxWindow || idx == fCustomProCtxWindow
+}
+
+// effectiveCustomCtxTokens 返回自定义表单指定上下文窗口字段当前的生效 token 数
+// （Pro 留空时继承 Flash，Flash 留空时取默认 128K）。
+func (m model) effectiveCustomCtxTokens(idx int) int {
+	read := func(i int) string {
+		if i >= 0 && i < len(m.setupCustomFields) {
+			return strings.TrimSpace(m.setupCustomFields[i].Value())
+		}
+		return ""
+	}
+	flashTok := config.ParseContextWindow(read(fCustomFlashCtxWindow), config.CustomDefaultContextWindow)
+	if idx == fCustomFlashCtxWindow {
+		return flashTok
+	}
+	return config.ParseContextWindow(read(fCustomProCtxWindow), flashTok)
+}
+
+// setCustomCtxPreset 将自定义表单的上下文窗口字段设为指定档位（0..len-1 对应 128K..1M）。
+func (m *model) setCustomCtxPreset(fieldIdx, presetIdx int) {
+	if !isCustomCtxField(fieldIdx) || fieldIdx >= len(m.setupCustomFields) {
+		return
+	}
+	if presetIdx < 0 {
+		presetIdx = 0
+	}
+	if presetIdx >= len(config.ContextWindowPresets) {
+		presetIdx = len(config.ContextWindowPresets) - 1
+	}
+	m.setupCustomFields[fieldIdx].SetValue(strconv.Itoa(config.ContextWindowPresets[presetIdx].Tokens))
+}
+
+// handleCustomCtxKey 处理自定义表单上下文窗口选择器上的按键（←/→ 调节、Space 循环、1-4 直选）。
+func (m *model) handleCustomCtxKey(fieldIdx int, key string) {
+	curIdx := config.NearestContextWindowPresetIdx(m.effectiveCustomCtxTokens(fieldIdx))
+	n := len(config.ContextWindowPresets)
+	switch key {
+	case "left", "h":
+		if curIdx > 0 {
+			m.setCustomCtxPreset(fieldIdx, curIdx-1)
+		} else {
+			m.setCustomCtxPreset(fieldIdx, 0)
+		}
+	case "right", "l":
+		if curIdx < n-1 {
+			m.setCustomCtxPreset(fieldIdx, curIdx+1)
+		} else {
+			m.setCustomCtxPreset(fieldIdx, n-1)
+		}
+	case " ", "space":
+		m.setCustomCtxPreset(fieldIdx, (curIdx+1)%n)
+	case "1", "2", "3", "4":
+		idx := int(key[0] - '1')
+		if idx >= 0 && idx < n {
+			m.setCustomCtxPreset(fieldIdx, idx)
+		}
+	}
+}
+
+// focusPresetField 在预设供应商第二步的 API key (0) 与 context_window (1) 间切换焦点。
+func (m *model) focusPresetField(idx int) {
+	idx = (idx%2 + 2) % 2
+	m.setupPresetFieldIdx = idx
+	if idx == 0 {
+		m.setupInput.Focus()
+	} else {
+		m.setupInput.Blur()
+	}
+}
+
+// handlePresetCtxKey 处理预设供应商上下文窗口选择器上的按键（←/→ 调节、Space 循环、1-4 直选）。
+func (m *model) handlePresetCtxKey(key string) {
+	n := len(config.ContextWindowPresets)
+	if m.setupPresetCtxIdx < 0 || m.setupPresetCtxIdx >= n {
+		m.setupPresetCtxIdx = n - 1
+	}
+	switch key {
+	case "left", "h":
+		if m.setupPresetCtxIdx > 0 {
+			m.setupPresetCtxIdx--
+		}
+	case "right", "l":
+		if m.setupPresetCtxIdx < n-1 {
+			m.setupPresetCtxIdx++
+		}
+	case " ", "space":
+		m.setupPresetCtxIdx = (m.setupPresetCtxIdx + 1) % n
+	case "1", "2", "3", "4":
+		idx := int(key[0] - '1')
+		if idx >= 0 && idx < n {
+			m.setupPresetCtxIdx = idx
+		}
+	}
+}
+
+// renderCtxWindowSelector 渲染 128K | 256K | 512K | 1M 分段档位选择条。
+// 若历史配置中存在非标准档位（例如老配置 64K），在用户未手动调档前温和展示当前值。
+func renderCtxWindowSelector(tokens int, focused bool) string {
+	activeIdx := -1
+	for i, p := range config.ContextWindowPresets {
+		if tokens == p.Tokens {
+			activeIdx = i
+			break
+		}
+	}
+
+	bracketSt := lipgloss.NewStyle().Foreground(dimColor)
+	if focused {
+		bracketSt = lipgloss.NewStyle().Foreground(highlightColor)
+	}
+	sep := lipgloss.NewStyle().Foreground(borderColor).Render("│")
+
+	pills := make([]string, len(config.ContextWindowPresets))
+	for i, p := range config.ContextWindowPresets {
+		selected := i == activeIdx
+		switch {
+		case selected && focused:
+			pills[i] = lipgloss.NewStyle().Foreground(highlightColor).Background(selBgColor).Bold(true).
+				Render(" ▸" + p.Label + " ")
+		case selected:
+			pills[i] = lipgloss.NewStyle().Foreground(strongFgColor).Bold(true).
+				Render("  " + p.Label + " ")
+		default:
+			pills[i] = lipgloss.NewStyle().Foreground(dimColor).
+				Render("  " + p.Label + " ")
+		}
+	}
+
+	bar := bracketSt.Render("[") + strings.Join(pills, sep) + bracketSt.Render("]")
+	if activeIdx < 0 && tokens > 0 {
+		bar += lipgloss.NewStyle().Foreground(dimColor).Render(" (" + config.FormatContextWindowLabel(tokens) + ")")
+	} else if focused {
+		bar += lipgloss.NewStyle().Foreground(dimColor).Render(" ←/→")
+	}
+	return bar
+}
+
 // enterSetupStep2 从第一步进入第二步:按选中项准备对应的输入控件。
 // 选中「已保存的自定义」→ 预填该存档;选中「其它(自定义)」→ 空表单新建;预设 → 清空的 api_key 输入框。
 func (m *model) enterSetupStep2() {
@@ -283,6 +423,9 @@ func (m *model) enterSetupStep2() {
 	}
 	m.setupInput.SetValue("")
 	m.setupInput.Focus()
+	m.setupPresetFieldIdx = 0
+	defCfg := config.DefaultFor(m.curProvider(), "")
+	m.setupPresetCtxIdx = config.NearestContextWindowPresetIdx(defCfg.Flash.ContextWindow)
 }
 
 // setupModalBlock 只渲染 modal 本身(不放置),供 overlay 使用。
@@ -314,8 +457,25 @@ func (m model) setupModalBlock() string {
 			body = provName + "\n\n" + m.setupCustomFormBlock()
 			footer = T("setup.footer.step_custom")
 		} else {
-			inputLabel := lipgloss.NewStyle().Foreground(dimColor).Render(T("setup.input_label"))
-			body = provName + "\n\n" + inputLabel + "\n  " + m.setupInput.View()
+			keyFocus := m.setupPresetFieldIdx == 0
+			ctxFocus := m.setupPresetFieldIdx == 1
+			keyMark, ctxMark := "  ", "  "
+			keyLblSt := lipgloss.NewStyle().Foreground(dimColor)
+			ctxLblSt := lipgloss.NewStyle().Foreground(dimColor)
+			if keyFocus {
+				keyMark = lipgloss.NewStyle().Foreground(highlightColor).Render("▸ ")
+				keyLblSt = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
+			} else if ctxFocus {
+				ctxMark = lipgloss.NewStyle().Foreground(highlightColor).Render("▸ ")
+				ctxLblSt = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
+			}
+			presetTok := config.ContextWindowPresets[len(config.ContextWindowPresets)-1].Tokens
+			if m.setupPresetCtxIdx >= 0 && m.setupPresetCtxIdx < len(config.ContextWindowPresets) {
+				presetTok = config.ContextWindowPresets[m.setupPresetCtxIdx].Tokens
+			}
+			body = provName + "\n\n" +
+				keyMark + keyLblSt.Render(T("setup.input_label")) + "\n  " + m.setupInput.View() + "\n\n" +
+				ctxMark + ctxLblSt.Render(T("setup.ctx_window_label")) + "  " + renderCtxWindowSelector(presetTok, ctxFocus)
 			footer = T("setup.footer.step_preset")
 		}
 	}
@@ -361,6 +521,12 @@ func (m model) setupCustomFormBlock() string {
 			bracketStyle = lipgloss.NewStyle().Foreground(highlightColor)
 		}
 
+		if isCustomCtxField(i) {
+			field := renderCtxWindowSelector(m.effectiveCustomCtxTokens(i), focused)
+			b.WriteString(marker + labelStyle.Render(def.label) + "  " + field + "\n")
+			continue
+		}
+
 		view := ""
 		if i < len(m.setupCustomFields) {
 			view = m.setupCustomFields[i].View()
@@ -396,7 +562,7 @@ func (m *model) buildCustomConfig() (*config.Config, string, string) {
 		Model:         v(fCustomFlashModel),
 		APIKey:        v(fCustomFlashAPIKey),
 		MaxTokens:     atoiOr(v(fCustomFlashMaxTokens), config.CustomDefaultMaxTokens),
-		ContextWindow: atoiOr(v(fCustomFlashCtxWindow), config.CustomDefaultContextWindow),
+		ContextWindow: config.ParseContextWindow(v(fCustomFlashCtxWindow), config.CustomDefaultContextWindow),
 	}
 	if flash.BaseURL == "" || flash.Model == "" || flash.APIKey == "" {
 		return nil, "", T("setup.error.custom_flash")
@@ -406,7 +572,7 @@ func (m *model) buildCustomConfig() (*config.Config, string, string) {
 		Model:         v(fCustomProModel),
 		APIKey:        v(fCustomProAPIKey),
 		MaxTokens:     atoiOr(v(fCustomProMaxTokens), config.CustomDefaultMaxTokens),
-		ContextWindow: atoiOr(v(fCustomProCtxWindow), config.CustomDefaultContextWindow),
+		ContextWindow: config.ParseContextWindow(v(fCustomProCtxWindow), flash.ContextWindow),
 	}
 	if pro.BaseURL == "" {
 		pro.BaseURL = flash.BaseURL
@@ -430,7 +596,9 @@ func (m *model) focusCustomField(idx int) {
 	for i := range m.setupCustomFields {
 		m.setupCustomFields[i].Blur()
 	}
-	m.setupCustomFields[idx].Focus()
+	if !isCustomCtxField(idx) {
+		m.setupCustomFields[idx].Focus()
+	}
 	m.setupFieldIdx = idx
 }
 
@@ -467,6 +635,11 @@ func (m *model) submitSetup() tea.Cmd {
 			return nil
 		}
 		cfg = config.DefaultFor(provider, val) // 预设供应商:套 modelConfig 默认 + 该 key
+		if m.setupPresetCtxIdx >= 0 && m.setupPresetCtxIdx < len(config.ContextWindowPresets) {
+			cw := config.ContextWindowPresets[m.setupPresetCtxIdx].Tokens
+			cfg.Flash.ContextWindow = cw
+			cfg.Pro.ContextWindow = cw
+		}
 	}
 	if err := config.Save(cfg); err != nil {
 		m.setupErr = fmt.Sprintf(T("setup.error.save"), err)

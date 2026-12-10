@@ -151,8 +151,10 @@ type model struct {
 	setupDeleteConfirm string
 	setupProviderIdx   int
 	setupStep          int
-	setupCustomFields  []textinput.Model
-	setupFieldIdx      int
+	setupCustomFields   []textinput.Model
+	setupFieldIdx       int
+	setupPresetFieldIdx int // 预设供应商第二步焦点：0=API key, 1=context_window 档位选择
+	setupPresetCtxIdx   int // 预设供应商选中的 ContextWindowPresets 下标（默认 1M）
 
 	// activeModelRole 是上一轮 / 当前流的实际生效角色 ("flash" / "pro")。
 	// 每条新用户消息默认从 flash 起手;agent.ModelSwitchMsg 到达时更新为 pro。
@@ -1584,14 +1586,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
-		// 配置 modal 期间:custom 表单转发给焦点字段,预设供应商转发给 setupInput(允许粘贴 key)
+		// 配置 modal 期间:custom 表单转发给焦点字段(context_window 档位选择忽略粘贴),预设供应商转发给 setupInput
 		if m.showSetup {
 			if m.setupStep == 1 && m.setupIsCustomForm() {
+				if isCustomCtxField(m.setupFieldIdx) {
+					return m, nil
+				}
 				if m.setupFieldIdx >= 0 && m.setupFieldIdx < len(m.setupCustomFields) {
 					var c tea.Cmd
 					m.setupCustomFields[m.setupFieldIdx], c = m.setupCustomFields[m.setupFieldIdx].Update(msg)
 					return m, c
 				}
+				return m, nil
+			}
+			if m.setupStep == 1 && m.setupPresetFieldIdx != 0 {
 				return m, nil
 			}
 			var c tea.Cmd
@@ -1711,13 +1719,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 
-			// 配置输入统一禁空格:url / model / api_key / 数字都不含空格,误触/粘错直接挡掉
-			//(保存时另有 strings.TrimSpace 兜底首尾)。
-			if s := msg.String(); s == " " || s == "space" {
-				return m, nil
-			}
-
-			// 第二步 · 自定义:多字段表单(Tab/↑↓ 切字段,Enter 保存)。
+			// 第二步 · 自定义:多字段表单(Tab/↑↓ 切字段,context_window 用 ←/→/Space/1-4 选档位,Enter 保存)。
 			if m.setupIsCustomForm() {
 				switch msg.String() {
 				case "enter":
@@ -1729,6 +1731,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.focusCustomField(m.setupFieldIdx - 1)
 					return m, nil
 				}
+				if isCustomCtxField(m.setupFieldIdx) {
+					m.handleCustomCtxKey(m.setupFieldIdx, msg.String())
+					return m, nil
+				}
+				// 文本输入框禁空格:url / model / api_key / 数字均不含空格
+				if s := msg.String(); s == " " || s == "space" {
+					return m, nil
+				}
 				if m.setupFieldIdx >= 0 && m.setupFieldIdx < len(m.setupCustomFields) {
 					var c tea.Cmd
 					m.setupCustomFields[m.setupFieldIdx], c = m.setupCustomFields[m.setupFieldIdx].Update(msg)
@@ -1737,9 +1747,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 
-			// 第二步 · 预设供应商:单 api_key 字段(Enter 保存)。
-			if msg.String() == "enter" {
+			// 第二步 · 预设供应商:API key + context_window 档位选择(Tab/↑↓ 切换,←/→ 选档,Enter 保存)。
+			switch msg.String() {
+			case "enter":
 				return m, m.submitSetup()
+			case "tab", "down":
+				m.focusPresetField(m.setupPresetFieldIdx + 1)
+				return m, nil
+			case "shift+tab", "up":
+				m.focusPresetField(m.setupPresetFieldIdx - 1)
+				return m, nil
+			}
+			if m.setupPresetFieldIdx == 1 {
+				m.handlePresetCtxKey(msg.String())
+				return m, nil
+			}
+			if s := msg.String(); s == " " || s == "space" {
+				return m, nil
 			}
 			var c tea.Cmd
 			m.setupInput, c = m.setupInput.Update(msg)
