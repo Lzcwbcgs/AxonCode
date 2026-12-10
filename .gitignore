@@ -1,4 +1,32 @@
-# 编译产物
+# AxonCode 本机配置、凭据和会话数据
+.axoncode
+.deepx
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+model.yaml
+model.yml
+provider.yaml
+provider.yml
+mcp.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 构建、打包和测试输出
+/axoncode
+/axoncode.exe
+/bin/
+/build/
+/dist/
+/release/
+/coverage/
+/test-artifacts/
+/axoncode_*.zip
+/axoncode_*.tar.gz
 *.exe
 *.exe~
 *.dll
@@ -11,44 +39,37 @@
 *.obj
 *.lib
 
-# Go 相关
+# 本地依赖和 Go 工作区
+/node_modules/
 /go/pkg/mod/
-*.test
 go.work
 go.work.sum
 
-# 二进制文件 - 项目名称
-/axoncode
-/axoncode.exe
-
-# 测试临时文件
+# 临时文件、日志和下载缓存
 tmp/
+.cache/
 testdata/*.tmp
+*.part
+*.tmp
+*.log
+*.log.*
+*.onnx
+*.onnx_data
 
-# 编辑器/IDE
+# 编辑器和操作系统
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
-.DS_Store
 *.bak
 *.orig
-
-# 系统文件
 .DS_Store
 Thumbs.db
 ehthumbs.db
 Desktop.ini
 
-# 日志
-*.log
-
-#.axoncode
-.axoncode
+# 本地笔记与工具产物
 promo
-
-# 内部笔记 / 不对外的 roadmap 等
 .notes
-# playwright
 .playwright-mcp

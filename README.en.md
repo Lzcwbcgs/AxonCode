@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-AxonCode is based on an MIT-licensed project by itmisx.
+AxonCode is my Windows-first adaptation of [deepx-code](https://github.com/itmisx/deepx-code) by itmisx, with a redesigned terminal interface. The original MIT license and copyright notice are preserved in [LICENSE](LICENSE).
 
 </div>
 

@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · **한국어**
 
-AxonCode는 itmisx의 MIT 라이선스 프로젝트를 기반으로 개발되었습니다.
+AxonCode는 itmisx의 [deepx-code](https://github.com/itmisx/deepx-code)를 바탕으로 제가 개발한 파생 프로젝트입니다. Windows를 우선 지원하며 터미널 UI를 재설계했습니다. 원본 MIT 라이선스와 저작권 고지는 [LICENSE](LICENSE)에 보존되어 있습니다.
 
 </div>
 

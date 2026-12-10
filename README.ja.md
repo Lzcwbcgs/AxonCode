@@ -10,7 +10,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語** · [한국어](README.ko.md)
 
-AxonCode は itmisx の MIT ライセンスのプロジェクトをもとに開発されています。
+AxonCode は itmisx の [deepx-code](https://github.com/itmisx/deepx-code) をもとに私が開発した派生版です。Windows を優先し、ターミナル UI を再設計しました。元の MIT ライセンスと著作権表示は [LICENSE](LICENSE) に残しています。
 
 </div>
 

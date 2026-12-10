@@ -10,7 +10,7 @@
 
 简体中文 · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-AxonCode 基于 itmisx 的 MIT 开源项目开发。
+AxonCode 是我基于 itmisx 的 [deepx-code](https://github.com/itmisx/deepx-code) 做的二次开发版本，优先支持 Windows，并重构了终端界面。原项目的 MIT 许可证和版权声明保留在 [LICENSE](LICENSE)。
 
 </div>
 
@@ -354,6 +354,11 @@ rm -f ~/.local/bin/axoncode && rm -rf ~/.axoncode
 
 # Windows：删除 %LOCALAPPDATA%\Programs\axoncode 和 %USERPROFILE%\.axoncode
 ```
+
+## 本地数据与构建产物
+
+模型配置和 API Key、MCP 配置、会话记录及模型缓存保存在用户目录下的 `.axoncode` 中。`.gitignore` 也会忽略放进工作区的这些本机文件，以及常见凭据、日志、临时文件和构建产物。发布用的压缩包可通过 GitHub Releases 分发。
+
 
 ## 📄 License
 
