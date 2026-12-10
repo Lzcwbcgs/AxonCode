@@ -4,7 +4,10 @@ import (
 	"axoncode/agent"
 	"axoncode/config"
 	"axoncode/tools"
+	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -60,7 +63,11 @@ func newSetupCustomFields() []textinput.Model {
 		ti.Prompt = "" // 去掉默认 "> ",避免和外层 [ ] 重复、并节省列宽
 		ti.Placeholder = def.placeholder
 		ti.CharLimit = 256
-		ti.SetWidth(40)
+		if isCustomModelField(i) {
+			ti.SetWidth(26) // 右侧预留「获取模型」按钮空间，使整行右缘与其它 40 列输入框齐平
+		} else {
+			ti.SetWidth(40)
+		}
 		fields[i] = ti
 	}
 	if len(fields) > 0 {
@@ -273,6 +280,326 @@ func isCustomCtxField(idx int) bool {
 	return idx == fCustomFlashCtxWindow || idx == fCustomProCtxWindow
 }
 
+// isCustomModelField 判断自定义表单字段是否为支持手动输入与自动拉取的模型名字段。
+func isCustomModelField(idx int) bool {
+	return idx == fCustomFlashModel || idx == fCustomProModel
+}
+
+// setupModelsFetchedMsg 是异步拉取 /models 完成后的回执消息。
+type setupModelsFetchedMsg struct {
+	gen      int
+	fieldIdx int
+	cacheKey string
+	host     string
+	models   []string
+	err      error
+}
+
+const setupModelPickerMaxVisible = 10
+
+// resolveSetupModelEndpoint 解析指定 model 字段对应的 base_url 与 api_key（Pro 留空自动继承 Flash）。
+func (m model) resolveSetupModelEndpoint(fieldIdx int) (baseURL, apiKey, host string) {
+	read := func(i int) string {
+		if i >= 0 && i < len(m.setupCustomFields) {
+			return strings.TrimSpace(m.setupCustomFields[i].Value())
+		}
+		return ""
+	}
+	if fieldIdx == fCustomProModel {
+		baseURL = read(fCustomProBaseURL)
+		apiKey = read(fCustomProAPIKey)
+	}
+	if baseURL == "" {
+		baseURL = read(fCustomFlashBaseURL)
+	}
+	if apiKey == "" {
+		apiKey = read(fCustomFlashAPIKey)
+	}
+	host = baseURL
+	if u, err := url.Parse(baseURL); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	return baseURL, apiKey, host
+}
+
+// triggerSetupModelFetch 触发自定义表单 model 字段的模型列表拉取：
+// 命中 modal 会话级缓存且非强制刷新时立即展开选择器；否则发起异步 HTTP /models 请求。
+func (m *model) triggerSetupModelFetch(fieldIdx int, forceRefresh bool) tea.Cmd {
+	baseURL, apiKey, host := m.resolveSetupModelEndpoint(fieldIdx)
+	if baseURL == "" {
+		m.setupErr = T("setup.models.need_url")
+		return nil
+	}
+	cacheKey := baseURL + "\x00" + apiKey
+	if !forceRefresh && m.setupModelCache != nil {
+		if cached, ok := m.setupModelCache[cacheKey]; ok && len(cached) > 0 {
+			m.setupErr = ""
+			m.openSetupModelPicker(fieldIdx, host, cached)
+			return nil
+		}
+	}
+	m.setupErr = ""
+	m.setupModelFetching = true
+	m.setupModelPickerHost = host
+	m.setupModelFetchGen++
+	gen := m.setupModelFetchGen
+	return func() tea.Msg {
+		models, err := config.FetchModels(context.Background(), baseURL, apiKey)
+		return setupModelsFetchedMsg{
+			gen:      gen,
+			fieldIdx: fieldIdx,
+			cacheKey: cacheKey,
+			host:     host,
+			models:   models,
+			err:      err,
+		}
+	}
+}
+
+// handleSetupModelsFetched 处理异步拉取结果：校验代数后写缓存并打开选择器，失败则展示清晰提示。
+func (m *model) handleSetupModelsFetched(msg setupModelsFetchedMsg) {
+	if msg.gen != m.setupModelFetchGen || !m.showSetup || m.setupStep != 1 {
+		return
+	}
+	m.setupModelFetching = false
+	if msg.err != nil {
+		if errors.Is(msg.err, config.ErrModelsAuthRequired) {
+			m.setupErr = T("setup.models.err_auth")
+		} else {
+			m.setupErr = fmt.Sprintf(T("setup.models.err_fetch"), msg.err)
+		}
+		return
+	}
+	if m.setupModelCache == nil {
+		m.setupModelCache = make(map[string][]string)
+	}
+	m.setupModelCache[msg.cacheKey] = msg.models
+	m.setupErr = ""
+	m.openSetupModelPicker(msg.fieldIdx, msg.host, msg.models)
+}
+
+// openSetupModelPicker 打开可筛选的模型选择子视图，若当前输入框已有值则自动定位到同名项。
+func (m *model) openSetupModelPicker(fieldIdx int, host string, models []string) {
+	m.setupModelPickerOpen = true
+	m.setupModelPickerField = fieldIdx
+	m.setupModelPickerHost = host
+	m.setupModelPickerList = models
+	m.setupModelPickerIdx = 0
+
+	f := textinput.New()
+	f.Prompt = ""
+	f.Placeholder = T("setup.models.filter_placeholder")
+	f.CharLimit = 128
+	f.SetWidth(34)
+	f.Focus()
+	m.setupModelFilter = f
+
+	for i := range m.setupCustomFields {
+		m.setupCustomFields[i].Blur()
+	}
+
+	if fieldIdx >= 0 && fieldIdx < len(m.setupCustomFields) {
+		cur := strings.TrimSpace(m.setupCustomFields[fieldIdx].Value())
+		for i, id := range models {
+			if id == cur {
+				m.setupModelPickerIdx = i
+				break
+			}
+		}
+	}
+}
+
+// closeSetupModelPicker 关闭模型选择器并把焦点还原到原 model 输入框。
+func (m *model) closeSetupModelPicker() {
+	m.setupModelPickerOpen = false
+	m.setupModelFilter.Blur()
+	m.setupModelFetchFocus = false
+	m.focusCustomField(m.setupModelPickerField)
+}
+
+// resetSetupModelFetchState 清理拉取与选择器瞬态（退回上一步、关闭或提交时调用）。
+func (m *model) resetSetupModelFetchState() {
+	m.setupModelFetchFocus = false
+	m.setupModelPickerOpen = false
+	m.setupModelFetching = false
+	m.setupModelFetchGen++
+	m.setupModelFilter.Blur()
+}
+
+// filteredSetupModels 按筛选输入框中的空格分词（大小写不敏感）过滤拉取到的模型列表。
+func (m model) filteredSetupModels() []string {
+	q := strings.TrimSpace(strings.ToLower(m.setupModelFilter.Value()))
+	if q == "" {
+		return m.setupModelPickerList
+	}
+	tokens := strings.Fields(q)
+	out := make([]string, 0, len(m.setupModelPickerList))
+	for _, id := range m.setupModelPickerList {
+		low := strings.ToLower(id)
+		matched := true
+		for _, tok := range tokens {
+			if !strings.Contains(low, tok) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// applySelectedSetupModel 将当前高亮模型写入对应自定义字段并关闭选择器。
+func (m *model) applySelectedSetupModel() {
+	filtered := m.filteredSetupModels()
+	if len(filtered) == 0 {
+		return
+	}
+	idx := m.setupModelPickerIdx
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(filtered) {
+		idx = len(filtered) - 1
+	}
+	chosen := filtered[idx]
+	if m.setupModelPickerField >= 0 && m.setupModelPickerField < len(m.setupCustomFields) {
+		m.setupCustomFields[m.setupModelPickerField].SetValue(chosen)
+		m.setupCustomFields[m.setupModelPickerField].CursorEnd()
+	}
+	m.setupErr = ""
+	m.closeSetupModelPicker()
+}
+
+// handleSetupModelPickerKey 处理模型选择器内的导航、筛选、刷新与选中按键。
+func (m *model) handleSetupModelPickerKey(msg tea.KeyPressMsg) tea.Cmd {
+	filtered := m.filteredSetupModels()
+	n := len(filtered)
+	switch msg.String() {
+	case "up", "ctrl+p":
+		if n > 0 && m.setupModelPickerIdx > 0 {
+			m.setupModelPickerIdx--
+		}
+		return nil
+	case "down", "ctrl+n":
+		if n > 0 && m.setupModelPickerIdx < n-1 {
+			m.setupModelPickerIdx++
+		}
+		return nil
+	case "pgup", "pageup":
+		if n > 0 {
+			m.setupModelPickerIdx -= setupModelPickerMaxVisible
+			if m.setupModelPickerIdx < 0 {
+				m.setupModelPickerIdx = 0
+			}
+		}
+		return nil
+	case "pgdown", "pagedown":
+		if n > 0 {
+			m.setupModelPickerIdx += setupModelPickerMaxVisible
+			if m.setupModelPickerIdx >= n {
+				m.setupModelPickerIdx = n - 1
+			}
+		}
+		return nil
+	case "enter":
+		m.applySelectedSetupModel()
+		return nil
+	case "ctrl+r", "f5":
+		m.setupModelPickerOpen = false
+		return m.triggerSetupModelFetch(m.setupModelPickerField, true)
+	}
+	prev := m.setupModelFilter.Value()
+	var c tea.Cmd
+	m.setupModelFilter, c = m.setupModelFilter.Update(msg)
+	if m.setupModelFilter.Value() != prev {
+		m.setupModelPickerIdx = 0
+	}
+	return c
+}
+
+// setupModelPickerBlock 渲染可筛选的端点模型列表子视图。
+func (m model) setupModelPickerBlock() string {
+	roleLabel := "Flash"
+	if m.setupModelPickerField == fCustomProModel {
+		roleLabel = "Pro"
+	}
+	title := lipgloss.NewStyle().Bold(true).Foreground(strongFgColor).Render(
+		fmt.Sprintf(T("setup.models.picker_title"), roleLabel)) +
+		lipgloss.NewStyle().Foreground(dimColor).Render(
+			"  ("+fmt.Sprintf(T("setup.models.picker_count"), m.setupModelPickerHost, len(m.setupModelPickerList))+")")
+
+	filtered := m.filteredSetupModels()
+	filterView := m.setupModelFilter.View()
+	if w := lineDisplayWidth(filterView); w > 34 {
+		filterView = ansi.Cut(filterView, 0, 34)
+	} else if w < 34 {
+		filterView += strings.Repeat(" ", 34-w)
+	}
+	filterLine := lipgloss.NewStyle().Foreground(dimColor).Render(T("setup.models.filter_label")) + " " +
+		lipgloss.NewStyle().Foreground(highlightColor).Render("[ ") +
+		filterView +
+		lipgloss.NewStyle().Foreground(highlightColor).Render(" ]") +
+		lipgloss.NewStyle().Foreground(dimColor).Render("  "+fmt.Sprintf(T("setup.models.match_count"), len(filtered), len(m.setupModelPickerList)))
+
+	var rows []string
+	if len(filtered) == 0 {
+		rows = append(rows, lipgloss.NewStyle().Foreground(dimColor).Render("  "+T("setup.models.no_match")))
+	} else {
+		idx := m.setupModelPickerIdx
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(filtered) {
+			idx = len(filtered) - 1
+		}
+		start := 0
+		if len(filtered) > setupModelPickerMaxVisible {
+			start = idx - setupModelPickerMaxVisible/2
+			if start < 0 {
+				start = 0
+			}
+			if maxStart := len(filtered) - setupModelPickerMaxVisible; start > maxStart {
+				start = maxStart
+			}
+		}
+		end := start + setupModelPickerMaxVisible
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		const rowW = 62
+		for i := start; i < end; i++ {
+			marker := "  "
+			if i == idx {
+				marker = "▸ "
+			}
+			line := marker + filtered[i]
+			if cur := ansi.StringWidth(line); cur > rowW {
+				line = ansi.Truncate(line, rowW, "…")
+			} else if cur < rowW {
+				line += strings.Repeat(" ", rowW-cur)
+			}
+			rows = append(rows, modalOptionStyle(i == idx, false).Render(line))
+		}
+		if len(filtered) > setupModelPickerMaxVisible {
+			scrollHint := fmt.Sprintf("  %d/%d", idx+1, len(filtered))
+			rows = append(rows, lipgloss.NewStyle().Foreground(subtleColor).Render(scrollHint))
+		}
+	}
+
+	parts := []string{
+		title,
+		"",
+		filterLine,
+		"",
+		strings.Join(rows, "\n"),
+		"",
+		lipgloss.NewStyle().Foreground(dimColor).Render(T("setup.models.picker_footer")),
+	}
+	return wrapModal(lipgloss.JoinVertical(lipgloss.Left, parts...), 72, m.width)
+}
+
 // effectiveCustomCtxTokens 返回自定义表单指定上下文窗口字段当前的生效 token 数
 // （Pro 留空时继承 Flash，Flash 留空时取默认 128K）。
 func (m model) effectiveCustomCtxTokens(idx int) int {
@@ -413,6 +740,7 @@ func renderCtxWindowSelector(tokens int, focused bool) string {
 func (m *model) enterSetupStep2() {
 	m.setupStep = 1
 	m.setupErr = ""
+	m.resetSetupModelFetchState()
 	if m.setupIsCustomForm() {
 		m.setupCustomFields = newSetupCustomFields()
 		m.setupFieldIdx = 0
@@ -431,6 +759,9 @@ func (m *model) enterSetupStep2() {
 // setupModalBlock 只渲染 modal 本身(不放置),供 overlay 使用。
 // 两步:setupStep==0 选供应商;==1 填配置(预设供应商单填 api_key,custom 填 10 字段表单)。
 func (m model) setupModalBlock() string {
+	if m.setupModelPickerOpen {
+		return m.setupModelPickerBlock()
+	}
 	// 标题 + 括号写明保存路径(去掉所有说明性提示文字)。
 	savePath := "~/.axoncode/model.yaml"
 	if p, err := config.Path(); err == nil {
@@ -455,7 +786,14 @@ func (m model) setupModalBlock() string {
 		}
 		if m.setupIsCustomForm() {
 			body = provName + "\n\n" + m.setupCustomFormBlock()
-			footer = T("setup.footer.step_custom")
+			switch {
+			case isCustomModelField(m.setupFieldIdx):
+				footer = T("setup.footer.step_custom_model")
+			case isCustomCtxField(m.setupFieldIdx):
+				footer = T("setup.footer.step_custom_ctx")
+			default:
+				footer = T("setup.footer.step_custom")
+			}
 		} else {
 			keyFocus := m.setupPresetFieldIdx == 0
 			ctxFocus := m.setupPresetFieldIdx == 1
@@ -481,6 +819,10 @@ func (m model) setupModalBlock() string {
 	}
 
 	parts := []string{title, "", body}
+	if m.setupModelFetching {
+		parts = append(parts, "", lipgloss.NewStyle().Foreground(accentColor).Render(
+			fmt.Sprintf(T("setup.models.fetching"), m.setupModelPickerHost)))
+	}
 	if m.setupErr != "" {
 		parts = append(parts, "", lipgloss.NewStyle().Foreground(errColor).Render("✗ "+m.setupErr))
 	}
@@ -530,6 +872,27 @@ func (m model) setupCustomFormBlock() string {
 		view := ""
 		if i < len(m.setupCustomFields) {
 			view = m.setupCustomFields[i].View()
+		}
+		if isCustomModelField(i) {
+			inputFocused := focused && !m.setupModelFetchFocus
+			btnFocused := focused && m.setupModelFetchFocus
+			inBracketSt := lipgloss.NewStyle().Foreground(dimColor)
+			if inputFocused {
+				inBracketSt = lipgloss.NewStyle().Foreground(highlightColor)
+			}
+			btnLabel := T("setup.models.fetch_btn")
+			var btn string
+			if btnFocused {
+				btn = lipgloss.NewStyle().Foreground(highlightColor).Background(selBgColor).Bold(true).
+					Render("[▸ " + btnLabel + " ]")
+			} else if focused {
+				btn = lipgloss.NewStyle().Foreground(accentColor).Bold(true).Render("[ " + btnLabel + " ]")
+			} else {
+				btn = lipgloss.NewStyle().Foreground(dimColor).Render("[ " + btnLabel + " ]")
+			}
+			field := inBracketSt.Render("[ ") + view + inBracketSt.Render(" ]") + "  " + btn
+			b.WriteString(marker + labelStyle.Render(def.label) + "  " + field + "\n")
+			continue
 		}
 		field := bracketStyle.Render("[ ") + view + bracketStyle.Render(" ]")
 		b.WriteString(marker + labelStyle.Render(def.label) + "  " + field + "\n")
@@ -593,6 +956,7 @@ func (m *model) focusCustomField(idx int) {
 		return
 	}
 	idx = (idx%n + n) % n
+	m.setupModelFetchFocus = false
 	for i := range m.setupCustomFields {
 		m.setupCustomFields[i].Blur()
 	}
@@ -677,6 +1041,8 @@ func (m *model) submitSetup() tea.Cmd {
 	m.setupRequired = false
 	m.setupErr = ""
 	m.setupStep = 0
+	m.resetSetupModelFetchState()
+	m.setupModelCache = nil
 	m.setupCustomFields = nil
 	m.setupFieldIdx = 0
 	m.setupInput.Reset()
@@ -712,6 +1078,8 @@ func (m *model) openSetupModal() {
 	m.setupDeleteConfirm = ""
 	m.setupStep = 0
 	m.setupFieldIdx = 0
+	m.resetSetupModelFetchState()
+	m.setupModelCache = nil
 	m.setupCustomFields = nil
 	m.setupInput.SetValue("")
 	m.setupInput.Blur()

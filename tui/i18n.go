@@ -629,8 +629,64 @@ var translations = map[string]map[Lang]string{
 		LangEN: "Tab/↑↓ switch · ←/→ context · Enter save · Esc back · Ctrl+C quit",
 	},
 	"setup.footer.step_custom": {
-		LangZH: "Tab/↑↓ 切换字段 · ←/→ 选上下文 · Enter 保存 · Esc 返回 · Ctrl+C 退出",
-		LangEN: "Tab/↑↓ fields · ←/→ context · Enter save · Esc back · Ctrl+C quit",
+		LangZH: "Tab/↑↓ 切字段 · Ctrl+F 获取模型 · ←/→ 选上下文 · Enter 保存 · Esc 返回",
+		LangEN: "Tab/↑↓ fields · Ctrl+F fetch models · ←/→ context · Enter save · Esc back",
+	},
+	"setup.footer.step_custom_model": {
+		LangZH: "手写或 →/Ctrl+F 获取模型 · Tab/↑↓ 切字段 · Enter 保存 · Esc 返回",
+		LangEN: "Type or →/Ctrl+F fetch · Tab/↑↓ fields · Enter save · Esc back",
+	},
+	"setup.footer.step_custom_ctx": {
+		LangZH: "←/→/Space/1-4 选上下文(128K~1M) · Tab/↑↓ 切字段 · Enter 保存",
+		LangEN: "←/→/Space/1-4 context (128K–1M) · Tab/↑↓ fields · Enter save",
+	},
+	"setup.models.fetch_btn": {
+		LangZH: "获取模型",
+		LangEN: "Fetch",
+	},
+	"setup.models.fetching": {
+		LangZH: "⟳ 正在从 %s 拉取模型列表…（Esc 取消）",
+		LangEN: "⟳ Fetching models from %s… (Esc to cancel)",
+	},
+	"setup.models.need_url": {
+		LangZH: "请先在上方填写 base_url，再获取模型列表",
+		LangEN: "Enter base_url above before fetching models",
+	},
+	"setup.models.err_auth": {
+		LangZH: "端点要求鉴权（HTTP 401/403）：请先填写或检查 api_key 后重试",
+		LangEN: "Endpoint requires auth (HTTP 401/403): fill or verify api_key and retry",
+	},
+	"setup.models.err_fetch": {
+		LangZH: "获取模型列表失败: %v（可直接手动填写模型名）",
+		LangEN: "Failed to fetch models: %v (you can still type the model name manually)",
+	},
+	"setup.models.picker_title": {
+		LangZH: "选择 %s 模型",
+		LangEN: "Select %s Model",
+	},
+	"setup.models.picker_count": {
+		LangZH: "%s · 共 %d 个模型",
+		LangEN: "%s · %d models",
+	},
+	"setup.models.filter_label": {
+		LangZH: "筛选:",
+		LangEN: "Filter:",
+	},
+	"setup.models.filter_placeholder": {
+		LangZH: "输入关键字筛选…",
+		LangEN: "Type keywords to filter…",
+	},
+	"setup.models.match_count": {
+		LangZH: "匹配 %d/%d",
+		LangEN: "%d/%d",
+	},
+	"setup.models.no_match": {
+		LangZH: "(无匹配模型，可按 Esc 返回手动输入)",
+		LangEN: "(no matching models — press Esc to type manually)",
+	},
+	"setup.models.picker_footer": {
+		LangZH: "↑/↓ 选择 · 输入筛选 · Enter 选用 · Ctrl+R 刷新 · Esc 返回",
+		LangEN: "↑/↓ select · type to filter · Enter pick · Ctrl+R refresh · Esc back",
 	},
 	"setup.error.empty": {
 		LangZH: "API key 不能为空",

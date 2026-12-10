@@ -151,10 +151,20 @@ type model struct {
 	setupDeleteConfirm string
 	setupProviderIdx   int
 	setupStep          int
-	setupCustomFields   []textinput.Model
-	setupFieldIdx       int
-	setupPresetFieldIdx int // 预设供应商第二步焦点：0=API key, 1=context_window 档位选择
-	setupPresetCtxIdx   int // 预设供应商选中的 ContextWindowPresets 下标（默认 1M）
+	setupCustomFields     []textinput.Model
+	setupFieldIdx         int
+	setupPresetFieldIdx   int                 // 预设供应商第二步焦点：0=API key, 1=context_window 档位选择
+	setupPresetCtxIdx     int                 // 预设供应商选中的 ContextWindowPresets 下标（默认 1M）
+	setupModelFetchFocus  bool                // 自定义表单 model 行焦点是否在右侧「获取模型」按钮上
+	setupModelPickerOpen  bool                // 是否正展开自动拉取的模型选择列表
+	setupModelPickerField int                 // 模型选择器回填目标字段（fCustomFlashModel / fCustomProModel）
+	setupModelPickerHost  string              // 模型选择器标题显示的端点 host
+	setupModelPickerList  []string            // 拉取到的全量模型 ID 列表
+	setupModelPickerIdx   int                 // 模型选择器当前选中项下标（在筛选结果内）
+	setupModelFilter      textinput.Model     // 模型选择器关键字筛选输入框
+	setupModelCache       map[string][]string // modal 会话级拉取缓存（key=baseURL+"\x00"+apiKey）
+	setupModelFetching    bool                // 是否正在异步拉取模型列表
+	setupModelFetchGen    int                 // 异步拉取请求代数，防过期响应回灌
 
 	// activeModelRole 是上一轮 / 当前流的实际生效角色 ("flash" / "pro")。
 	// 每条新用户消息默认从 flash 起手;agent.ModelSwitchMsg 到达时更新为 pro。
@@ -1586,11 +1596,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
-		// 配置 modal 期间:custom 表单转发给焦点字段(context_window 档位选择忽略粘贴),预设供应商转发给 setupInput
+		// 配置 modal 期间:模型选择器打开时转给筛选框;custom 表单转给焦点字段(context_window 与获取按钮忽略粘贴)
 		if m.showSetup {
+			if m.setupModelPickerOpen {
+				var c tea.Cmd
+				m.setupModelFilter, c = m.setupModelFilter.Update(msg)
+				m.setupModelPickerIdx = 0
+				return m, c
+			}
 			if m.setupStep == 1 && m.setupIsCustomForm() {
 				if isCustomCtxField(m.setupFieldIdx) {
 					return m, nil
+				}
+				if isCustomModelField(m.setupFieldIdx) && m.setupModelFetchFocus {
+					m.setupModelFetchFocus = false
+					m.setupCustomFields[m.setupFieldIdx].Focus()
 				}
 				if m.setupFieldIdx >= 0 && m.setupFieldIdx < len(m.setupCustomFields) {
 					var c tea.Cmd
@@ -1662,6 +1682,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "ctrl+c":
 				return m, tea.Quit
 			case "esc":
+				// 模型选择器打开时，Esc 仅关闭选择器回到自定义表单。
+				if m.setupModelPickerOpen {
+					m.closeSetupModelPicker()
+					return m, nil
+				}
+				// 正在异步拉取模型列表时，Esc 先取消等待而不退回上一步。
+				if m.setupModelFetching {
+					m.setupModelFetching = false
+					m.setupModelFetchGen++
+					return m, nil
+				}
 				// 有待确认的删除时,Esc 先撤销它(而不是直接关掉整个面板)。
 				if m.setupStep == 0 && m.setupDeleteConfirm != "" {
 					m.setupDeleteConfirm = ""
@@ -1671,6 +1702,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.setupStep == 1 {
 					m.setupStep = 0
 					m.setupErr = ""
+					m.resetSetupModelFetchState()
 					m.setupInput.Blur()
 					for i := range m.setupCustomFields {
 						m.setupCustomFields[i].Blur()
@@ -1683,10 +1715,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.showSetup = false
 				m.setupErr = ""
+				m.resetSetupModelFetchState()
 				m.setupInput.Reset()
 				m.setupInput.Blur()
 				m.input.Focus()
 				return m, nil
+			}
+
+			// 模型选择器子视图：支持关键字筛选、↑/↓ 选型、Enter 回填、Ctrl+R 强制刷新。
+			if m.setupModelPickerOpen {
+				return m, m.handleSetupModelPickerKey(msg)
 			}
 
 			// 第一步:选供应商(↑/↓ 竖排切换,←/→ 同效;Enter 进入填配置)。
@@ -1719,11 +1757,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 
-			// 第二步 · 自定义:多字段表单(Tab/↑↓ 切字段,context_window 用 ←/→/Space/1-4 选档位,Enter 保存)。
+			// 第二步 · 自定义:多字段表单(Tab/↑↓ 切字段,model 支持手动输入或获取模型,context_window 用 ←/→/Space/1-4 选档位,Enter 保存)。
 			if m.setupIsCustomForm() {
-				switch msg.String() {
-				case "enter":
-					return m, m.submitSetup()
+				key := msg.String()
+				switch key {
 				case "tab", "down":
 					m.focusCustomField(m.setupFieldIdx + 1)
 					return m, nil
@@ -1731,12 +1768,44 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.focusCustomField(m.setupFieldIdx - 1)
 					return m, nil
 				}
+				// model 字段：支持 Ctrl+F / F5 直接拉取，或在末尾按 → 切到「获取模型」按钮后按 Enter/Space 拉取。
+				if isCustomModelField(m.setupFieldIdx) {
+					if key == "ctrl+f" || key == "f5" {
+						return m, m.triggerSetupModelFetch(m.setupFieldIdx, false)
+					}
+					if m.setupModelFetchFocus {
+						switch key {
+						case "enter", " ", "space":
+							return m, m.triggerSetupModelFetch(m.setupFieldIdx, false)
+						case "left", "backspace":
+							m.setupModelFetchFocus = false
+							m.setupCustomFields[m.setupFieldIdx].Focus()
+							return m, nil
+						case "right":
+							return m, nil
+						default:
+							// 在按钮上直接打字时平滑切回手动输入，不吞掉用户按键
+							m.setupModelFetchFocus = false
+							m.setupCustomFields[m.setupFieldIdx].Focus()
+						}
+					} else if key == "right" {
+						fi := m.setupCustomFields[m.setupFieldIdx]
+						if fi.Position() >= len([]rune(fi.Value())) {
+							m.setupModelFetchFocus = true
+							m.setupCustomFields[m.setupFieldIdx].Blur()
+							return m, nil
+						}
+					}
+				}
+				if key == "enter" {
+					return m, m.submitSetup()
+				}
 				if isCustomCtxField(m.setupFieldIdx) {
-					m.handleCustomCtxKey(m.setupFieldIdx, msg.String())
+					m.handleCustomCtxKey(m.setupFieldIdx, key)
 					return m, nil
 				}
 				// 文本输入框禁空格:url / model / api_key / 数字均不含空格
-				if s := msg.String(); s == " " || s == "space" {
+				if key == " " || key == "space" {
 					return m, nil
 				}
 				if m.setupFieldIdx >= 0 && m.setupFieldIdx < len(m.setupCustomFields) {
@@ -2571,6 +2640,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m, cmd = m.submitUserInput(input)
 			return m, cmd
 		}
+
+	case setupModelsFetchedMsg:
+		m.handleSetupModelsFetched(msg)
+		return m, nil
 
 	case visionCapMsg:
 		// 视觉能力探测回执:更新当前会话的能力表(立刻影响后续发图走 base64 还是 OCR)+ 覆盖缓存。
