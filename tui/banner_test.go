@@ -345,21 +345,21 @@ func TestActivityBreathingSpacing(t *testing.T) {
 	}
 }
 
-// TestAutoExpandingInputBox 验证输入框初始为单行 + 上下对称 1 行呼吸留白，
+// TestAutoExpandingInputBox 验证输入框初始为紧凑单行（上细线 + 1 行正文 + 下细线），
 // 输入多行或超宽软换行时自动增高至上限，清空后自动回落为单行。
 func TestAutoExpandingInputBox(t *testing.T) {
 	m := buildBannerSampleModel(80, 30)
 
-	// 1. 初始空态：单行 + 上下各 1 行对称留白
+	// 1. 初始空态：紧凑单行（上下 ─ 细线直接包裹单行输入，无多余空行）
 	m0 := m.metrics()
-	if m0.inputTextRows != 1 || m0.inputPadRows != 1 {
-		t.Fatalf("initial input should be 1 row + 1 top/bot pad: rows=%d pad=%d", m0.inputTextRows, m0.inputPadRows)
+	if m0.inputTextRows != 1 {
+		t.Fatalf("initial input should be 1 row: rows=%d", m0.inputTextRows)
 	}
-	if m0.inputTextY != m0.inputTopBarY+2 {
-		t.Fatalf("inputTextY = %d, want inputTopBarY+2 (%d)", m0.inputTextY, m0.inputTopBarY+2)
+	if m0.inputTextY != m0.inputTopBarY+1 {
+		t.Fatalf("inputTextY = %d, want inputTopBarY+1 (%d)", m0.inputTextY, m0.inputTopBarY+1)
 	}
-	if m0.inputBotBarY != m0.inputTextY+2 {
-		t.Fatalf("inputBotBarY = %d, want inputTextY+2 (%d)", m0.inputBotBarY, m0.inputTextY+2)
+	if m0.inputBotBarY != m0.inputTextY+1 {
+		t.Fatalf("inputBotBarY = %d, want inputTextY+1 (%d)", m0.inputBotBarY, m0.inputTextY+1)
 	}
 
 	// 2. 通过 Ctrl+J 插入两处换行 → 自动增高到 3 行
@@ -371,8 +371,8 @@ func TestAutoExpandingInputBox(t *testing.T) {
 	if m1.inputTextRows != 3 {
 		t.Fatalf("after 2 newlines inputTextRows = %d, want 3", m1.inputTextRows)
 	}
-	if m1.inputBotBarY-m1.inputTopBarY != 3+1+1+1 {
-		t.Fatalf("expanded box span = %d, want 6", m1.inputBotBarY-m1.inputTopBarY)
+	if m1.inputBotBarY-m1.inputTopBarY != 3+1 {
+		t.Fatalf("expanded box span = %d, want 4", m1.inputBotBarY-m1.inputTopBarY)
 	}
 
 	// 3. 插入超出上限的多行 → 夹在 inputMaxTextRows

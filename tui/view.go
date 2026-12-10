@@ -27,11 +27,9 @@ func (m model) wrapView(content string) tea.View {
 //	[0, bodyH)                       聊天视口可见内容（chatW 列）+ 右侧轻量滚动条（1 列）
 //	[activityY, activityY+activityH) 活动状态区（空闲时 1 行呼吸空行；活跃时上下各留 1 行呼吸空隙包夹 spinner/摘要）
 //	[queuedY, queuedY+queuedH)       排队待发送消息（仅 len(queuedInput)>0 时占行）
-//	inputTopBarY                     输入框上细线 ─（高终端时 1 行）
-//	[inputTextY-pad, inputTextY)     输入框上内部呼吸空行（高终端时 1 行）
+//	inputTopBarY                     输入框上细线 ─（高终端时 1 行；─ 居中天然形成柔和上边距）
 //	[inputTextY, inputTextY+inRows)  输入框 textarea（初始 1 行，随内容自动增高至 6 行，左 ❯ gutter 2 列）
-//	[inputTextY+inRows, +pad)        输入框下内部呼吸空行（高终端时 1 行）
-//	inputBotBarY                     输入框下细线 ─（高终端时 1 行）
+//	inputBotBarY                     输入框下细线 ─（高终端时 1 行；─ 居中天然形成柔和下边距）
 //	[statusBarY, statusBarY+statusH) 状态栏（0 / 1 / 2 行，跟随输入框下方，Ctrl+B 或 /status 显隐）
 //	[statusBarY+statusH, m.height)   未占满时的底部留白（随对话增长自动收缩至 0）
 type frameMetrics struct {
@@ -46,7 +44,6 @@ type frameMetrics struct {
 	queuedH        int
 	queuedLines    []string
 	showRules      bool
-	inputPadRows   int
 	inputTextRows  int
 	activityY      int
 	queuedY        int
@@ -80,11 +77,6 @@ func (m model) metrics() frameMetrics {
 	if showRules {
 		ruleRows = 2 // 上细线 1 + 下细线 1
 	}
-	// 输入框上下内部各留 1 行对称呼吸留白（矮终端自动收起，保证正文不被挤没）。
-	inputPadRows := 0
-	if m.height >= 12 {
-		inputPadRows = 1
-	}
 
 	queuedLines := m.queuedDisplayLines(m.width)
 	activityLine := m.statusFooterLine(m.width)
@@ -106,7 +98,7 @@ func (m model) metrics() frameMetrics {
 	if inRows > inputMaxTextRows {
 		inRows = inputMaxTextRows
 	}
-	baseChrome := activityH + ruleRows + inputPadRows*2 + statusH
+	baseChrome := activityH + ruleRows + statusH
 	if maxIn := m.height - baseChrome - 1; maxIn < inRows {
 		if maxIn < 1 {
 			maxIn = 1
@@ -148,8 +140,7 @@ func (m model) metrics() frameMetrics {
 	if showRules {
 		inputTextY++
 	}
-	inputTextY += inputPadRows
-	inputBotBarY := inputTextY + inRows + inputPadRows - 1
+	inputBotBarY := inputTextY + inRows - 1
 	if showRules {
 		inputBotBarY++
 	}
@@ -167,7 +158,6 @@ func (m model) metrics() frameMetrics {
 		queuedH:        queuedH,
 		queuedLines:    queuedLines,
 		showRules:      showRules,
-		inputPadRows:   inputPadRows,
 		inputTextRows:  inRows,
 		activityY:      activityY,
 		queuedY:        queuedY,
@@ -233,11 +223,11 @@ func (m model) View() tea.View {
 		rows = append(rows, mtr.queuedLines...)
 	}
 
-	// === 4. 输入框（Claude Code 风格：上细线 + 对称呼吸留白 + 动态 1..6 行编辑区 + 下细线）===
+	// === 4. 输入框（Claude Code 风格：上细线 + 紧凑动态 1..6 行编辑区 + 下细线）===
 	if mtr.showRules {
 		rows = append(rows, m.inputRuleLine(m.width))
 	}
-	inputRows := m.renderInputRows(mtr.chatW, mtr.inputTextRows, mtr.inputPadRows)
+	inputRows := m.renderInputRows(mtr.chatW, mtr.inputTextRows)
 	for _, r := range inputRows {
 		rows = append(rows, r)
 	}

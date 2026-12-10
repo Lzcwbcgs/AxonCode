@@ -121,9 +121,6 @@ func (m *model) syncInputHeight() {
 		if m.height >= 8 {
 			nonInput += 2
 		}
-		if m.height >= 12 {
-			nonInput += 2 // 上下内部呼吸空行
-		}
 		if capH := m.height - nonInput - 2; capH < maxRows {
 			if capH < inputMinTextRows {
 				capH = inputMinTextRows
@@ -198,9 +195,9 @@ func (m model) inputRuleLine(width int) string {
 	return lipgloss.NewStyle().Foreground(m.inputBorderColor()).Render(strings.Repeat("─", width))
 }
 
-// renderInputRows 渲染输入框（含上下对称呼吸空行、左侧 ❯ 提示符与拖拽选区高亮），
-// 返回 padRows + textRows + padRows 行，随输入内容动态伸缩。
-func (m model) renderInputRows(chatW, textRows, padRows int) []string {
+// renderInputRows 渲染输入框 textarea（含左侧 ❯ 提示符与拖拽选区高亮），
+// 返回精确 textRows 行（上下 ─ 细线本身居于行中，天然留出半格对称空隙，对齐 Claude Code 观感）。
+func (m model) renderInputRows(chatW, textRows int) []string {
 	if textRows < 1 {
 		textRows = 1
 	}
@@ -219,25 +216,18 @@ func (m model) renderInputRows(chatW, textRows, padRows int) []string {
 		prompt = lipgloss.NewStyle().Foreground(dimColor).Bold(true).Render("❯ ")
 	}
 	blankGutter := strings.Repeat(" ", inputGutterWidth)
-	fullBlank := strings.Repeat(" ", chatW+scrollbarWidth)
 
-	rows := make([]string, 0, textRows+padRows*2)
-	for i := 0; i < padRows; i++ {
-		rows = append(rows, fullBlank)
-	}
+	rows := make([]string, textRows)
 	for i := 0; i < textRows; i++ {
 		tl := ""
 		if i < len(taLines) {
 			tl = taLines[i]
 		}
 		if i == 0 {
-			rows = append(rows, prompt+tl)
+			rows[i] = prompt + tl
 		} else {
-			rows = append(rows, blankGutter+tl)
+			rows[i] = blankGutter + tl
 		}
-	}
-	for i := 0; i < padRows; i++ {
-		rows = append(rows, fullBlank)
 	}
 	return rows
 }
