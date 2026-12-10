@@ -156,7 +156,8 @@ func downloadAndExtractORT(cacheDir string, onProgress ProgressFunc) error {
 	tmp.Close()
 	defer os.Remove(tmpPath)
 
-	if err := downloadFile(mirrorCandidates(ortDownloadURL), tmpPath, ortLibName, onProgress); err != nil {
+	// ONNX Runtime is executable code. Fetch it from the official release URL.
+	if err := tryDownload(ortDownloadURL, tmpPath, ortLibName, onProgress); err != nil {
 		return err
 	}
 
