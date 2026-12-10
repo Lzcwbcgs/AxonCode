@@ -72,6 +72,8 @@ go build -o axoncode .
 ./axoncode
 ```
 
+Windows 的语义路由和本地 OCR 依赖 ONNX Runtime。若界面提示 ONNX Runtime DLL 初始化失败（例如 Windows 错误 1114），请检查与 AxonCode 架构匹配的 [Microsoft Visual C++ v14 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)，更新后重启。
+
 **2. 在终端里进入项目并启动**
 
 axoncode 是个**终端程序**:打开一个终端,`cd` 进你的项目目录,运行 `axoncode` 即可进入交互式界面。

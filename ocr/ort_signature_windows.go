@@ -2,7 +2,6 @@ package ocr
 
 import (
 	"fmt"
-	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -17,10 +16,6 @@ var (
 
 // Hold the file open without write or delete sharing from signature check through load.
 func verifyORTLibrary(path string) (func(), error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
 	filename, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
