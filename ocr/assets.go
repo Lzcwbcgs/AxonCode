@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,70 +14,113 @@ import (
 	"time"
 )
 
-// 资源 URL。det/rec 用 MeKo-Christian/paddleocr-onnx (paddle2onnx 自动转 +
-// GH Actions release),dict 取 PaddleOCR 主仓的官方版本。
 const (
-	detModelURL = "https://github.com/MeKo-Christian/paddleocr-onnx/releases/download/v1.0.0/PP-OCRv5_mobile_det.onnx"
-	recModelURL = "https://github.com/MeKo-Christian/paddleocr-onnx/releases/download/v1.0.0/PP-OCRv5_mobile_rec.onnx"
-	dictURL     = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/ppocrv5_dict.txt"
-
 	detModelFile = "PP-OCRv5_mobile_det.onnx"
 	recModelFile = "PP-OCRv5_mobile_rec.onnx"
 	dictFile     = "ppocrv5_dict.txt"
-	readyMarker  = ".ready"
 )
+
+type ocrAsset struct {
+	name   string
+	url    string
+	size   int64
+	digest string
+}
+
+// PaddlePaddle's official ONNX exports and PaddleOCR's dictionary at fixed revisions.
+var ocrAssets = [...]ocrAsset{
+	{
+		name:   detModelFile,
+		url:    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx",
+		size:   4826518,
+		digest: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+	},
+	{
+		name:   recModelFile,
+		url:    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.onnx",
+		size:   16534782,
+		digest: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+	},
+	{
+		name:   dictFile,
+		url:    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/a38c087bcb2579f9ccc2068aea02ec893b1c2311/ppocr/utils/dict/ppocrv5_dict.txt",
+		size:   74012,
+		digest: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+	},
+}
 
 // ProgressFunc 下载进度回调,total 为 -1 表示未知。
 type ProgressFunc func(name string, current, total int64)
 
-// EnsureAssets 检测 cacheDir 下的全套资产 (ORT 动态库 + det/rec 模型 + dict)
-// 是否齐备,缺什么补什么。完成后写入 .ready 标记,后续启动幂等跳过。
+// EnsureAssets downloads missing or invalid OCR model files and the ONNX Runtime.
 func EnsureAssets(cacheDir string, onProgress ProgressFunc) error {
-	if isReady(cacheDir) {
-		return nil
+	if err := EnsureORT(cacheDir, onProgress); err != nil {
+		return fmt.Errorf("下载 onnxruntime 动态库失败: %w", err)
 	}
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		return err
-	}
-
-	// 1. ORT 动态库
-	libPath := filepath.Join(cacheDir, ortLibName)
-	if !fileExists(libPath) {
-		if err := downloadAndExtractORT(cacheDir, onProgress); err != nil {
-			return fmt.Errorf("下载 onnxruntime 动态库失败: %w", err)
+	for _, asset := range ocrAssets {
+		if err := asset.ensure(cacheDir, onProgress); err != nil {
+			return err
 		}
 	}
-
-	// 2. det 模型
-	detPath := filepath.Join(cacheDir, detModelFile)
-	if !fileExists(detPath) {
-		if err := downloadFile(mirrorCandidates(detModelURL), detPath, detModelFile, onProgress); err != nil {
-			return fmt.Errorf("下载 det 模型失败: %w", err)
-		}
-	}
-
-	// 3. rec 模型
-	recPath := filepath.Join(cacheDir, recModelFile)
-	if !fileExists(recPath) {
-		if err := downloadFile(mirrorCandidates(recModelURL), recPath, recModelFile, onProgress); err != nil {
-			return fmt.Errorf("下载 rec 模型失败: %w", err)
-		}
-	}
-
-	// 4. 字典
-	dictPath := filepath.Join(cacheDir, dictFile)
-	if !fileExists(dictPath) {
-		if err := downloadFile(mirrorCandidates(dictURL), dictPath, dictFile, onProgress); err != nil {
-			return fmt.Errorf("下载字典失败: %w", err)
-		}
-	}
-
-	return os.WriteFile(filepath.Join(cacheDir, readyMarker), []byte("ok"), 0644)
+	return nil
 }
 
 func isReady(cacheDir string) bool {
-	_, err := os.Stat(filepath.Join(cacheDir, readyMarker))
-	return err == nil
+	if !fileExists(filepath.Join(cacheDir, ortLibName)) {
+		return false
+	}
+	for _, asset := range ocrAssets {
+		if err := asset.verify(filepath.Join(cacheDir, asset.name)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (a ocrAsset) verify(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(f, a.size+1))
+	if err != nil {
+		return err
+	}
+	if n != a.size {
+		return fmt.Errorf("文件大小不符，期望 %d 字节", a.size)
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != a.digest {
+		return fmt.Errorf("SHA-256 校验失败")
+	}
+	return nil
+}
+
+func (a ocrAsset) ensure(cacheDir string, onProgress ProgressFunc) error {
+	dest := filepath.Join(cacheDir, a.name)
+	if a.verify(dest) == nil {
+		return nil
+	}
+	staging, err := os.MkdirTemp(cacheDir, ".ocr-download-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	tmp := filepath.Join(staging, a.name)
+	if err := DownloadTo(a.url, tmp, a.name, onProgress); err != nil {
+		return fmt.Errorf("下载 %s 失败: %w", a.name, err)
+	}
+	if err := a.verify(tmp); err != nil {
+		return fmt.Errorf("校验 %s 失败: %w", a.name, err)
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		if a.verify(dest) == nil {
+			return nil // Another caller published the same verified file.
+		}
+		return fmt.Errorf("保存 %s 失败: %w", a.name, err)
+	}
+	return nil
 }
 
 func fileExists(path string) bool {
@@ -85,7 +129,7 @@ func fileExists(path string) bool {
 }
 
 // downloadClient 给所有 OCR 资源下载共用:
-//   - ResponseHeaderTimeout 8s = dead/卡顿镜像快速跳过,健康服务器 headers 通常 <1s
+//   - ResponseHeaderTimeout 8s = 及时报告服务器无响应
 //   - TLSHandshakeTimeout 6s = 防国外 CDN 在国内握手卡死
 //   - 不设总体 Timeout,大模型文件 body 可能十几秒到几分钟
 var downloadClient = &http.Client{
@@ -93,25 +137,6 @@ var downloadClient = &http.Client{
 		ResponseHeaderTimeout: 8 * time.Second,
 		TLSHandshakeTimeout:   6 * time.Second,
 	},
-}
-
-// downloadFile 按 urls 顺序尝试,任一成功即返回。所有都失败时把最后一个错误带上下文返回。
-// 每个 URL 失败 (网络错误 / 非 200 / body 写入失败) 都自动跳下一个,不重试同一 URL。
-func downloadFile(urls []string, destPath, displayName string, onProgress ProgressFunc) error {
-	if len(urls) == 0 {
-		return fmt.Errorf("downloadFile: 没有候选 URL")
-	}
-	var lastErr error
-	for i, url := range urls {
-		err := tryDownload(url, destPath, displayName, onProgress)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		// 还有候选时不打印错误,免得正常回退也吓到用户
-		_ = i
-	}
-	return fmt.Errorf("所有镜像都失败,最后错误: %w", lastErr)
 }
 
 func tryDownload(url, destPath, displayName string, onProgress ProgressFunc) error {

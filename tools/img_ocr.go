@@ -11,7 +11,7 @@ import (
 
 // ImgOCR 工具入口:对单张图片路径做 OCR,把识别出的文本返回给模型。
 // 用于不支持视觉输入的 LLM (例如 DeepSeek),由模型显式调用获取图片文字。
-// 内部走 PP-OCRv5_mobile det+rec ONNX,首次调用会下载 ~37MB 资产到 ~/.axoncode/ocr/。
+// 内部走 PP-OCRv5_mobile det+rec ONNX,首次调用会下载模型和运行库到 ~/.axoncode/ocr/。
 //
 // 注意:**OCR 不再删图**。粘贴的图片在整个会话期间都可能被反复使用(支持视觉的模型直接发
 // base64、不支持的走 OCR;模型还可能中途切换),删早了会让后续轮次 / 模型切换 / 重发历史读不到图。
@@ -27,7 +27,7 @@ func ImgOCR(args map[string]any) ToolResult {
 	}
 
 	engine := ocr.Global()
-	// 第一次调用会触发下载;若已下载好就是个轻量 stat。
+	// 第一次调用会触发下载;已下载的资产会校验完整性。
 	if !engine.IsReady() {
 		if err := engine.EnsureAssets(nil); err != nil {
 			return ToolResult{

@@ -58,7 +58,7 @@ func New(cacheDir string) *OCR {
 	return &OCR{cacheDir: cacheDir}
 }
 
-// IsReady 资产是否已下载齐备 (有 .ready 标记)。未就绪时调用方应先 EnsureAssets。
+// IsReady 检查运行库文件是否存在，以及模型和字典是否通过完整性校验。未就绪时调用方应先 EnsureAssets。
 func (o *OCR) IsReady() bool { return isReady(o.cacheDir) }
 
 // CacheDir 返回缓存目录,外部可据此告知用户首次下载位置。

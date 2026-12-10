@@ -152,7 +152,7 @@ CreatePlan
 <details>
 <summary><b>로컬 OCR(이미지 읽기 보완)</b></summary>
 
-이미지를 붙여넣거나 경로를 주면 LLM이 `OCR` 도구(PaddleOCR PP-OCRv5)로 텍스트를 읽습니다. 첫 호출 시 OCR 모델(~37MB)과 ONNX runtime을 내려받고, 이후에는 **오프라인으로 수 초 내** 응답. 멀티모달 API 없이도 에러 스크린샷이나 UI 목업을 에이전트가 "읽을" 수 있습니다.
+이미지를 붙여넣거나 경로를 주면 LLM이 `OCR` 도구(PaddleOCR PP-OCRv5)로 텍스트를 읽습니다. 첫 호출 시 PaddlePaddle 공식 배포처에서 모델과 사전(약 21 MB)을 내려받아 SHA-256으로 검증하고, 필요하면 ONNX Runtime도 내려받습니다. 이후에는 **오프라인으로 수 초 내** 응답. 멀티모달 API 없이도 에러 스크린샷이나 UI 목업을 에이전트가 "읽을" 수 있습니다.
 
 </details>
 

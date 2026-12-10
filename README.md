@@ -160,7 +160,7 @@ CreatePlan
 <details>
 <summary><b>本地 OCR（补齐读图能力）</b></summary>
 
-粘贴图片或给出图片路径 → LLM 通过 `OCR` 工具（PaddleOCR PP-OCRv5）识别其中文字。首次自动下载 OCR 模型（~37MB）与 ONNX runtime，之后**离线、秒级**响应。让你不依赖多模态 API 也能让 agent「看懂」报错截图 / UI 稿。
+粘贴图片或给出图片路径 → LLM 通过 `OCR` 工具（PaddleOCR PP-OCRv5）识别其中文字。首次使用会从 PaddlePaddle 官方源下载模型和字典（约 21 MB）并校验 SHA-256，也会按需下载 ONNX Runtime，之后**离线、秒级**响应。让你不依赖多模态 API 也能让 agent「看懂」报错截图 / UI 稿。
 
 </details>
 

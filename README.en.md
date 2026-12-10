@@ -152,7 +152,7 @@ CreatePlan
 <details>
 <summary><b>Local OCR (fills the image-reading gap)</b></summary>
 
-Paste an image or give a path → the LLM reads its text via the `OCR` tool (PaddleOCR PP-OCRv5). The first call downloads the OCR model (~37MB) and the ONNX runtime; after that it's **offline and responds in seconds**. Lets the agent "see" an error screenshot or UI mockup without a multimodal API.
+Paste an image or give a path → the LLM reads its text via the `OCR` tool (PaddleOCR PP-OCRv5). The first call downloads the models and dictionary from their official PaddlePaddle sources (about 21 MB), verifies them with SHA-256, and downloads ONNX Runtime if needed; after that it's **offline and responds in seconds**. Lets the agent "see" an error screenshot or UI mockup without a multimodal API.
 
 </details>
 
