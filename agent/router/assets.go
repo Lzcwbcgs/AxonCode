@@ -1,8 +1,10 @@
 package router
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,20 +24,18 @@ const (
 	modelFile     = "e5-small-quantized.onnx"
 	tokenizerFile = "e5-small-tokenizer.json"
 
-	// 期望大小。下完校验一遍 —— 断点续传、CDN 截断、磁盘满都会留下一个"看起来存在"的残文件,
-	// 而残文件喂给 onnxruntime 只会得到一句意义不明的加载错误。
-	//
-	// 这两个数也是**多源的一致性凭证**:ModelScope 与 HuggingFace 上的同名文件字节数完全相同,
-	// 所以无论从哪个源下下来,校验口径都是同一个。
-	modelBytes     = 118308185
-	tokenizerBytes = 17082730
+	// 指纹取自 Xenova 在 Hugging Face 的原始文件，三个下载源共用同一组。
+	modelBytes      = 118308185
+	tokenizerBytes  = 17082730
+	modelSHA256     = "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+	tokenizerSHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
 )
 
 // 下载源按顺序尝试,前一个失败就换下一个。
 //
 // **ModelScope 排第一是因为国内可直连**:它是阿里的模型社区、机房在境内,不需要任何代理。
 // hf-mirror.com 虽然也是为国内做的镜像,但它是第三方个人维护、没有 SLA;huggingface.co
-// 则在国内基本要走代理。三个源上的文件字节数完全一致(见 modelBytes / tokenizerBytes)。
+// 则在国内基本要走代理。各来源的文件都必须匹配固定的 SHA-256。
 //
 // 多源不是锦上添花:关键词表删除后,语义模型是入口路由的唯一判据 ——
 // 下不下来直接决定这个功能有没有(见 router.go 包注释),单点源撑不起这个责任。
@@ -116,15 +116,31 @@ func AssetDir() (string, error) {
 	return filepath.Join(home, ".axoncode", "router"), nil
 }
 
-// assetsReady 判断模型和分词器都已完整落盘(按字节数校验)。
+// assetsReady verifies both cached files before they can be used.
 func assetsReady(dir string) bool {
-	return fileSized(filepath.Join(dir, modelFile), modelBytes) &&
-		fileSized(filepath.Join(dir, tokenizerFile), tokenizerBytes)
+	return verifyAsset(filepath.Join(dir, modelFile), modelBytes, modelSHA256) == nil &&
+		verifyAsset(filepath.Join(dir, tokenizerFile), tokenizerBytes, tokenizerSHA256) == nil
 }
 
-func fileSized(path string, want int64) bool {
-	fi, err := os.Stat(path)
-	return err == nil && fi.Size() == want
+func verifyAsset(path string, size int64, digest string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	// Read at most one byte beyond the expected size, including for a bad cache.
+	n, err := io.Copy(hash, io.LimitReader(f, size+1))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("文件大小不符，期望 %d 字节", size)
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != digest {
+		return errors.New("SHA-256 校验失败")
+	}
+	return nil
 }
 
 var ensureOnce sync.Once
@@ -144,42 +160,34 @@ func EnsureAssetsAsync(onDone func(Status, string)) {
 	})
 }
 
-// fetchAsset 把一个资产下到 dir/name,按 urls 的顺序逐个源尝试,直到拿到大小正确的文件。
-//
-// 大小不符与连不上按同一类处理、都换下一个源:镜像同步不全、CDN 返回一页 HTML 错误页、
-// 传输被截断,落到磁盘上都是"文件在但不对",区别只在原因,应对方式一样。
-//
-// 全部源都失败时,错误里带上每个源各自的原因 —— 只报最后一个会让人误判
-// (比如实际是磁盘满,却看到一句"连接超时")。
-func fetchAsset(dir string, urls []string, name string, size int64) error {
+// fetchAsset only publishes files that match the pinned digest.
+func fetchAsset(dir string, urls []string, name string, size int64, digest string) error {
 	dest := filepath.Join(dir, name)
-	if fileSized(dest, size) {
+	if verifyAsset(dest, size, digest) == nil {
 		return nil
 	}
-	tmp := dest + ".part" // 下到临时名再改名:半截文件不会被当成"已就绪"
+	staging, err := os.MkdirTemp(dir, ".download-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	tmp := filepath.Join(staging, name)
 
 	var fails []string
 	for _, u := range urls {
-		_ = os.Remove(tmp) // 清掉上一个源留下的残文件,免得续传逻辑往后追加
-		if err := ocr.DownloadTo(u, tmp, name, nil); err != nil {
+		err := ocr.DownloadTo(u, tmp, name, nil)
+		if err == nil {
+			err = verifyAsset(tmp, size, digest)
+		}
+		if err != nil {
 			fails = append(fails, fmt.Sprintf("%s: %v", srcHost(u), err))
 			continue
 		}
-		if !fileSized(tmp, size) {
-			got := int64(-1)
-			if fi, e := os.Stat(tmp); e == nil {
-				got = fi.Size()
-			}
-			fails = append(fails, fmt.Sprintf("%s: 大小不符(期望 %d,实得 %d)", srcHost(u), size, got))
-			continue
-		}
 		if err := os.Rename(tmp, dest); err != nil {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("保存 %s 失败: %w", name, err) // 磁盘问题,换源也没用
+			return fmt.Errorf("保存 %s 失败: %w", name, err)
 		}
 		return nil
 	}
-	_ = os.Remove(tmp)
 	return fmt.Errorf("下载 %s 失败,%d 个源都不可用 —— %s",
 		name, len(urls), strings.Join(fails, ";"))
 }
@@ -218,14 +226,15 @@ func ensureAssets() (Status, string) {
 			return s, m
 		}
 		for _, a := range []struct {
-			urls []string
-			name string
-			size int64
+			urls   []string
+			name   string
+			size   int64
+			digest string
 		}{
-			{modelURLs, modelFile, modelBytes},
-			{tokenizerURLs, tokenizerFile, tokenizerBytes},
+			{modelURLs, modelFile, modelBytes, modelSHA256},
+			{tokenizerURLs, tokenizerFile, tokenizerBytes, tokenizerSHA256},
 		} {
-			if err := fetchAsset(dir, a.urls, a.name, a.size); err != nil {
+			if err := fetchAsset(dir, a.urls, a.name, a.size, a.digest); err != nil {
 				setStatus(StatusFailed, err)
 				s, m := CurrentStatus()
 				return s, m
