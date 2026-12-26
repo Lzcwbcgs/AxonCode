@@ -1506,6 +1506,7 @@ func streamAttempt(
 		reasoningBuilder strings.Builder
 		inReasoning      bool
 		toolBuf          = map[int]*ToolCall{}
+		sawDone          bool
 		lastUsage        *UsageInfo // stream_options.include_usage 会在最后 chunk 返回 usage
 		finishReason     string     // 最后一个非空 finish_reason("stop"/"length"/"tool_calls"…),供主循环判断截断
 	)
@@ -1526,12 +1527,14 @@ func streamAttempt(
 		// 只在 data: 行上续命的话,模型纯思考期会被误判成卡死。
 		idle.Reset(streamIdleTimeout)
 
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
+		// SSE 字段冒号后的一个空格可省略。
+		data = strings.TrimPrefix(data, " ")
 		if data == "[DONE]" {
+			sawDone = true
 			break
 		}
 		var chunk sseChunk
@@ -1592,6 +1595,12 @@ func streamAttempt(
 	}
 	if err := scanner.Err(); err != nil {
 		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage, err
+	}
+	// 有的端点只发 finish_reason 或 [DONE]。两个结束信号都没收到时,
+	// 即使 HTTP 正常读到 EOF,也不能把可能只拼了一半的工具调用交给上层。
+	if len(toolBuf) > 0 && !sawDone && finishReason == "" {
+		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
+			fmt.Errorf("工具调用尚未完成，流式响应提前结束: %w", io.ErrUnexpectedEOF)
 	}
 
 	// 按 index 升序拼装最终 tool_calls。
