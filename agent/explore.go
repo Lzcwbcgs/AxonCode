@@ -121,6 +121,7 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 
 	var lastFile string
 	noProgressRounds := 0
+	truncatedRounds := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -133,10 +134,11 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 			<-drained
 			return "", fmt.Errorf("探索子 agent 上下文超预算(~%d/%d tokens),中止", est, ctxWin)
 		}
-		content, reasoning, toolCalls, _, _, err := streamOnce(
+		maxTokens := clampMaxTokens(in.Entry.MaxTokens, in.Entry.ContextWindow, convo)
+		content, reasoning, toolCalls, finishReason, usage, err := streamOnce(
 			ctx,
 			in.Entry.APIKey, in.Entry.BaseURL, in.Entry.Model,
-			convo, clampMaxTokens(in.Entry.MaxTokens, in.Entry.ContextWindow, convo), toolSpecs,
+			convo, maxTokens, toolSpecs,
 			in.Entry.ReasoningEffort, in.Entry.Thinking,
 			silent,
 		)
@@ -145,6 +147,19 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 			<-drained
 			return "", err
 		}
+
+		// 与主循环一致，截断的调用不进历史、不执行，只追加重试提示。
+		if len(toolCalls) > 0 && streamTruncated(finishReason, usage, maxTokens) {
+			if truncatedRounds >= maxGateNudges {
+				close(silent)
+				<-drained
+				return "", errTruncatedToolLoop
+			}
+			truncatedRounds++
+			convo = append(convo, ChatMessage{Role: "user", Content: truncatedToolNudge})
+			continue
+		}
+		truncatedRounds = 0
 
 		convo = append(convo, ChatMessage{
 			Role:             "assistant",
