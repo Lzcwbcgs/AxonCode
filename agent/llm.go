@@ -1510,6 +1510,7 @@ func streamAttempt(
 		inReasoning      bool
 		toolBuf          = map[int]*ToolCall{}
 		sawDone          bool
+		unknownFinish    string     // 保留首次未知原因，后续 stop 或 [DONE] 不能确认这批工具调用
 		lastUsage        *UsageInfo // stream_options.include_usage 会在最后 chunk 返回 usage
 		finishReason     string     // 非空 finish_reason，保留已收到的 length 供调用方判断截断
 	)
@@ -1552,7 +1553,7 @@ func streamAttempt(
 		// 流中错误可能只有顶层 error，没有 choices，后续 [DONE] 不能将它变成成功。
 		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
 			return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
-				errors.New("流式响应中服务端返回错误")
+				fmt.Errorf("流式响应中服务端返回错误: %s", chunk.Error)
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -1572,9 +1573,16 @@ func streamAttempt(
 		}
 		_ = inReasoning // 仅用于 reasoning/content 切换语义,保留变量便于将来加 boundary 处理
 		if fr := chunk.Choices[0].FinishReason; fr != nil && *fr != "" {
-			if *fr == "error" || *fr == "content_filter" {
+			switch *fr {
+			case "error", "content_filter":
 				return contentBuilder.String(), reasoningBuilder.String(), nil, *fr, lastUsage,
 					fmt.Errorf("流式响应异常结束: finish_reason=%s", *fr)
+			case "stop", "tool_calls", "function_call", "length":
+				// length 交给调用方的截断重试逻辑处理。
+			default:
+				if unknownFinish == "" {
+					unknownFinish = *fr
+				}
 			}
 			if finishReason != "length" {
 				finishReason = *fr
@@ -1610,11 +1618,16 @@ func streamAttempt(
 	if err := scanner.Err(); err != nil {
 		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage, err
 	}
-	// 有的端点只发 finish_reason 或 [DONE]。两个结束信号都没收到时,
-	// 即使 HTTP 正常读到 EOF,也不能把可能只拼了一半的工具调用交给上层。
-	if len(toolBuf) > 0 && !sawDone && finishReason == "" {
-		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
-			fmt.Errorf("工具调用尚未完成，流式响应提前结束: %w", io.ErrUnexpectedEOF)
+	if len(toolBuf) > 0 {
+		if unknownFinish != "" {
+			return contentBuilder.String(), reasoningBuilder.String(), nil, unknownFinish, lastUsage,
+				fmt.Errorf("工具调用未确认，未知的 finish_reason=%q: %w", unknownFinish, io.ErrUnexpectedEOF)
+		}
+		// 仅在端点省略 finish_reason 时，允许单独的 [DONE] 确认调用。
+		if finishReason == "" && !sawDone {
+			return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
+				fmt.Errorf("工具调用尚未完成，流式响应提前结束: %w", io.ErrUnexpectedEOF)
+		}
 	}
 
 	// 按 index 升序拼装最终 tool_calls。
