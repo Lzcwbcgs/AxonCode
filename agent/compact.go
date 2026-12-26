@@ -23,6 +23,27 @@ import (
 // 避免每圈闪「压缩中…/失败」刷屏(issue #201)。只有瞬时失败(超时/网络)才值得冷却重试。
 var ErrCompactTooFewTurns = errors.New("对话轮数不足,无需压缩")
 
+// ErrInvalidSummary 表示模型未返回可替换历史的摘要。不能对原历史做回收或裁切。
+var ErrInvalidSummary = errors.New("压缩摘要无效")
+
+// ValidateSummary 检查摘要是否有正文，同时识别模式行。旧版影子摘要可能只有模式行。
+func ValidateSummary(summary string) (hasMode bool, err error) {
+	hasBody := false
+	for line := range strings.Lines(summary) {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "最后模式:"), strings.HasPrefix(line, "最后模式："):
+			hasMode = true
+		case line != "":
+			hasBody = true
+		}
+	}
+	if !hasBody {
+		return false, fmt.Errorf("%w: 缺少正文", ErrInvalidSummary)
+	}
+	return hasMode, nil
+}
+
 // keepRecentTurns 是压缩时至少保留的最近对话轮数下限(与 compactKeepPct 预算取较大者)。
 // 2 轮能覆盖"最近指代",同时不过度保留。
 const keepRecentTurns = 2
@@ -376,7 +397,6 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 		// 整段都要留:历史不足保留预算,或预算边界就在最前一条 —— 没有可压缩前缀。
 		return "", 0, 0, fmt.Errorf("历史不足 %d%% 窗口,无需压缩", compactKeepPct)
 	}
-	cutIdx = keepStart
 
 	lastMode := "auto"
 	compressedUserCount := 0
@@ -391,7 +411,6 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 			lastMode = "auto"
 		}
 	}
-	compressedTurns = compressedUserCount
 
 	// 下限 256 tok(太小就失去摘要意义),上限 maxSummaryTokens(摘要不随窗口线性膨胀)。
 	summaryMax := min(max(ctxWin*3/100, 256), maxSummaryTokens)
@@ -420,11 +439,20 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 		}
 		summary, err = CallOnce(ctx, entry.APIKey, entry.BaseURL, entry.Model, convo, summaryMax)
 	}
+	if errors.Is(err, errInvalidTextResponse) {
+		return "", 0, 0, fmt.Errorf("%w: %w", ErrInvalidSummary, err)
+	}
 	if err != nil {
 		return "", 0, 0, err
 	}
-	if !strings.Contains(summary, "最后模式:") {
+	// 模式是元数据，不能用它把空响应变成可提交的摘要。
+	summary = strings.TrimSpace(summary)
+	hasMode, err := ValidateSummary(summary)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if !hasMode {
 		summary += "\n最后模式: " + lastMode
 	}
-	return summary, cutIdx, compressedTurns, nil
+	return summary, keepStart, compressedUserCount, nil
 }

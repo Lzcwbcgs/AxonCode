@@ -108,3 +108,13 @@ func TestCompactFailNote(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidSummaryEndsForegroundCompression(t *testing.T) {
+	m := model{compacting: true, compactingFG: true, chatContent: newChatLog(1 << 20)}
+	state := app.State{Summary: "original", History: []agent.ChatMessage{{Role: "user", Content: "keep"}}}
+	next, _ := m.Update(app.Update{Kind: "compact_failed", State: state, Text: agent.ErrInvalidSummary.Error()})
+	got := next.(model)
+	if got.compacting || got.compactingFG || got.summary != "original" || len(got.history) != 1 || !strings.Contains(got.chatContent.String(), agent.ErrInvalidSummary.Error()) {
+		t.Fatal("invalid summary must restore input and report failure with the original checkpoint")
+	}
+}
