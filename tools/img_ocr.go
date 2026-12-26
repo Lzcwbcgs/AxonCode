@@ -2,6 +2,7 @@ package tools
 
 import (
 	"axoncode/ocr"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,11 +22,15 @@ func ImgOCR(args map[string]any) ToolResult {
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
 	}
-	img, err := ReadImage(path)
+	img, err := readImageSnapshot(path)
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
 
+	decoded, err := img.decode()
+	if err != nil {
+		return ToolResult{Output: err.Error()}
+	}
 	engine := ocr.Global()
 	// 第一次调用会触发下载;已下载的资产会校验完整性。
 	if !engine.IsReady() {
@@ -37,7 +42,7 @@ func ImgOCR(args map[string]any) ToolResult {
 		}
 	}
 
-	text, err := engine.RecognizeImageText(img.Decoded)
+	text, err := engine.RecognizeImageText(decoded)
 	if err != nil {
 		return ToolResult{Output: fmt.Sprintf("OCR 失败: %v", err), Success: false}
 	}
@@ -54,7 +59,7 @@ func ImgOCR(args map[string]any) ToolResult {
 }
 
 // PasteCacheDir 返回粘贴图片的缓存目录 ~/.axoncode/ocr/cache;home 取不到则返回空串。
-// 单一来源:落盘(saveAttachedImage)、清理(SweepPasteCache)、视觉模型 OCR 拦截判定都用它。
+// 单一来源:落盘(SaveAttachedImage)、清理(SweepPasteCache)、视觉模型 OCR 拦截判定都用它。
 func PasteCacheDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -63,29 +68,109 @@ func PasteCacheDir() string {
 	return filepath.Join(home, ".axoncode", "ocr", "cache")
 }
 
+func pasteCacheRelative(path string) (string, bool) {
+	cache := PasteCacheDir()
+	if cache == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(cache, path)
+	return rel, err == nil && filepath.IsLocal(rel)
+}
+
+func InPasteCache(path string) bool {
+	_, ok := pasteCacheRelative(path)
+	return ok
+}
+
+// Saving, reading and sweeping must agree on the same directory boundary.
+func openPasteCache(create bool) (*os.Root, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{".axoncode", "ocr", "cache"} {
+		if create {
+			if err := root.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				root.Close()
+				return nil, err
+			}
+		}
+		info, err := root.Lstat(dir)
+		if err != nil {
+			root.Close()
+			return nil, fmt.Errorf("无法访问粘贴缓存目录 %s: %w", dir, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			root.Close()
+			return nil, fmt.Errorf("粘贴缓存目录 %s 不可用，不允许符号链接", dir)
+		}
+		next, err := root.OpenRoot(dir)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		opened, err := next.Stat(".")
+		if err != nil || !os.SameFile(info, opened) {
+			next.Close()
+			return nil, errors.New("粘贴缓存目录已变更")
+		}
+		root = next
+	}
+	return root, nil
+}
+
+func SaveAttachedImage(data []byte, index int) (string, error) {
+	root, err := openPasteCache(true)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrImageDenied, err)
+	}
+	defer root.Close()
+	name := fmt.Sprintf("%s-%d.png", time.Now().Format("20060102-150405.000000000"), index)
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		root.Remove(name)
+		return "", err
+	}
+	return filepath.Join(root.Name(), name), nil
+}
+
 // SweepPasteCache 清理 ~/.axoncode/ocr/cache 下修改时间超过 maxAge 的粘贴图片。
 // 在程序启动时调用(非阻塞):把图片生命周期跟 OCR 调用解耦——会话期间随用随有,
 // 旧的统一按时效清掉,不堆积。删除失败静默(文件可能正被占用/已被清)。
 func SweepPasteCache(maxAge time.Duration) {
-	cacheDir := PasteCacheDir()
-	if cacheDir == "" {
+	root, err := openPasteCache(false)
+	if err != nil {
 		return
 	}
-	entries, err := os.ReadDir(cacheDir)
+	defer root.Close()
+	dir, err := root.Open(".")
 	if err != nil {
-		return // 目录不存在(从没粘过图)或读不了 → 无事可清
+		return
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return
 	}
 	cutoff := time.Now().Add(-maxAge)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		info, err := e.Info()
+		info, err := root.Lstat(e.Name())
 		if err != nil {
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(cacheDir, e.Name()))
+			_ = root.Remove(e.Name())
 		}
 	}
 }

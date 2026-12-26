@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -1086,7 +1085,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Content == "" {
 			m.inputSelecting = false // 选区只是复制标记,粘贴图片不清空 value
 			if data, err := readClipboardImage(); err == nil {
-				path, ferr := saveAttachedImage(data, len(m.attachedImagePaths)+1)
+				path, ferr := tools.SaveAttachedImage(data, len(m.attachedImagePaths)+1)
 				if ferr != nil {
 					m.appendChat("System", "保存粘贴图片失败: "+ferr.Error())
 					return m, nil
@@ -1984,7 +1983,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+v":
 			// 剪贴板有图就落盘并插入到输入框;没图则下落到 textinput 走文本粘贴。
 			if data, err := readClipboardImage(); err == nil {
-				path, err := saveAttachedImage(data, len(m.attachedImagePaths)+1)
+				path, err := tools.SaveAttachedImage(data, len(m.attachedImagePaths)+1)
 				if err != nil {
 					m.appendChat("System", "保存粘贴图片失败: "+err.Error())
 					return m, nil
@@ -2567,25 +2566,6 @@ func (m model) buildUserMessage(text string) agent.ChatMessage {
 		ImagePaths:  append([]string(nil), m.attachedImagePaths...),
 		WorkingMode: m.workingMode,
 	}
-}
-
-// saveAttachedImage 把刚粘贴的 PNG 字节写到 ~/.axoncode/ocr/cache/ 下的新文件,
-// 返回该文件的绝对路径。失败时返回空串 + 错误,调用方决定怎么提示用户。
-func saveAttachedImage(data []byte, index int) (string, error) {
-	cacheDir := tools.PasteCacheDir()
-	if cacheDir == "" {
-		return "", fmt.Errorf("无法确定粘贴缓存目录")
-	}
-	if err := os.MkdirAll(cacheDir, 0700); err != nil {
-		return "", err
-	}
-	// 时间戳精确到纳秒,避免连续粘贴的文件名冲突
-	name := fmt.Sprintf("%s-%d.png", time.Now().Format("20060102-150405.000000000"), index)
-	path := filepath.Join(cacheDir, name)
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 // insertImagePlaceholder 在输入框当前光标位置插入第 n 张图的引用。

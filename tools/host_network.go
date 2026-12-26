@@ -32,17 +32,25 @@ var specialNetworks = []netip.Prefix{
 }
 
 type hostNetwork struct {
-	private []netip.Prefix
-	lookup  func(context.Context, string, string) ([]netip.Addr, error)
-	dial    func(context.Context, string, string) (net.Conn, error)
+	private      []netip.Prefix
+	invalidCIDRs int
+	lookup       func(context.Context, string, string) ([]netip.Addr, error)
+	dial         func(context.Context, string, string) (net.Conn, error)
 }
 
 func newHostNetwork() *hostNetwork {
 	p := &hostNetwork{lookup: net.DefaultResolver.LookupNetIP, dial: (&net.Dialer{Timeout: fetchTimeout}).DialContext}
 	for s := range strings.SplitSeq(os.Getenv("AXONCODE_WEB_PRIVATE_CIDRS"), ",") {
-		if prefix, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
-			p.private = append(p.private, prefix)
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
 		}
+		prefix, err := netip.ParsePrefix(s)
+		if err != nil {
+			p.invalidCIDRs++
+			continue
+		}
+		p.private = append(p.private, prefix)
 	}
 	return p
 }
@@ -86,6 +94,9 @@ func (p *hostNetwork) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	for _, ip := range ips {
 		if !p.allows(ip.Unmap()) {
+			if p.invalidCIDRs > 0 {
+				return nil, fmt.Errorf("%w: %s；AXONCODE_WEB_PRIVATE_CIDRS 含 %d 个无效网段，请检查 CIDR 格式", errNetworkDenied, u.Hostname(), p.invalidCIDRs)
+			}
 			return nil, fmt.Errorf("%w: %s", errNetworkDenied, u.Hostname())
 		}
 	}

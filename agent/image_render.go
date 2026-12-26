@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +25,19 @@ const (
 	nonVisionReminder = "(注:你不是视觉模型,看不到图片本身,请调用 OCR 工具按本条消息中给出的图片路径逐一识别;不要凭空猜测图片内容。)"
 )
 
+type imageFiles []os.FileInfo
+
+func (files imageFiles) contains(info os.FileInfo) bool {
+	return slices.ContainsFunc(files, func(other os.FileInfo) bool { return os.SameFile(other, info) })
+}
+
+// A turn reuses successful decode checks, but only the last request's
+// attachments and pending injections count as already visible to the model.
+type imageTurn struct {
+	validator tools.ImageValidator
+	visible   imageFiles
+}
+
 // renderConvoImages 把携带图片(ImagePaths 非空)的消息,按"当轮要跑的模型支不支持视觉"即时渲染成
 // 发送形态;其余消息原样返回。返回的是副本,**不改动 convo 的规范形态**(规范形态只存路径不存
 // base64 —— 历史小、缓存友好;base64 只在发请求这一刻临时生成)。
@@ -32,7 +47,15 @@ const (
 //
 // 入口路由和中途 SwitchModel 都走这里 —— 同一条带图消息,发给视觉模型是 base64、发给非视觉模型
 // 是路径+OCR,所以模型中途从视觉切到非视觉也不会因带着 base64 被 4xx 拒掉。
-func renderConvoImages(convo []ChatMessage, vision bool) ([]ChatMessage, error) {
+func (turn *imageTurn) renderConvoImages(convo []ChatMessage, vision bool) ([]ChatMessage, error) {
+	turn.visible = nil
+	current := -1
+	for i := len(convo) - 1; i >= 0; i-- {
+		if convo[i].Role == "user" {
+			current = i
+			break
+		}
+	}
 	out := make([]ChatMessage, len(convo))
 	for i, m := range convo {
 		if len(m.ImagePaths) == 0 {
@@ -42,10 +65,10 @@ func renderConvoImages(convo []ChatMessage, vision bool) ([]ChatMessage, error) 
 			out[i] = m
 			continue
 		}
-		rendered, err := renderImages(m, vision)
+		rendered, err := turn.renderImages(m, vision)
 		out[i] = rendered
 		// An expired historical attachment must not prevent future turns.
-		if err != nil && i == len(convo)-1 {
+		if err != nil && i == current {
 			return out, err
 		}
 	}
@@ -92,12 +115,12 @@ func stripImageParts(m ChatMessage) ChatMessage {
 
 // Read each attachment at its first reference. Unreferenced images follow the text.
 // Failed paths never appear in the model input, including after a vision downgrade.
-func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
+func (turn *imageTurn) renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
 	var parts []ContentPart
 	var text strings.Builder
 	var firstErr error
 	seen := make(map[string]bool)
-	attached := false
+	var attached imageFiles
 	addText := func(seg string) {
 		if !vision {
 			text.WriteString(seg)
@@ -113,7 +136,7 @@ func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
 			return
 		}
 		seen[path] = true
-		img, err := tools.ReadImage(path)
+		img, err := turn.validator.ReadImage(path)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("图片 #%d: %w", idx+1, err)
@@ -121,11 +144,15 @@ func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
 			addText("[图片不可用]")
 			return
 		}
-		attached = true
+		if attached.contains(img.Info) {
+			return
+		}
+		attached = append(attached, img.Info)
 		if !vision {
 			addText(" " + img.Path + " ")
 			return
 		}
+		turn.visible = append(turn.visible, img.Info)
 		url := "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 		parts = append(parts, ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: url}})
 	}
@@ -136,13 +163,15 @@ func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
 		idx, _ := strconv.Atoi(m.Content[loc[2]:loc[3]])
 		if idx >= 1 && idx <= len(m.ImagePaths) {
 			attach(idx - 1)
+		} else if !vision {
+			addText(m.Content[loc[0]:loc[1]])
 		}
 	}
 	addText(m.Content[prev:])
 	for i := range m.ImagePaths {
 		attach(i)
 	}
-	if !attached {
+	if len(attached) == 0 {
 		return ChatMessage{Role: m.Role, Content: strings.TrimSpace(m.Content + " [图片不可用]")}, firstErr
 	}
 	if !vision {
@@ -150,43 +179,6 @@ func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
 	}
 	addText(visionReminder)
 	return ChatMessage{Role: m.Role, ContentParts: parts}, firstErr
-}
-
-// ocrTargetsInlinedImage 判断(对视觉模型而言)这次 OCR 调用是不是在"绕路 OCR 它本可直接看的图"。
-// 命中两类即拦截:
-//
-//	(a) 路径精确等于本轮已内联给它的某张图(ImagePaths);
-//	(b) 路径落在 axoncode 自己的粘贴缓存目录 ~/.axoncode/ocr/cache 内 —— 那里的文件对视觉模型一律是
-//	    "已内联看过"的图;视觉轮里模型甚至会**瞎猜一个(可能不存在的)缓存路径**来 OCR((a) 抓不到),
-//	    用目录前缀把这种猜测也一并拦下。
-//
-// 解析失败 / 路径既不在 ImagePaths 也不在缓存目录 → false 放行(视觉模型 OCR 一个外部文件是正当需求)。
-func ocrTargetsInlinedImage(argsJSON string, convo []ChatMessage) bool {
-	var args struct {
-		Path string `json:"path"`
-	}
-	if json.Unmarshal([]byte(argsJSON), &args) != nil {
-		return false
-	}
-	target := filepath.Clean(strings.TrimSpace(args.Path))
-	if target == "" {
-		return false
-	}
-	// (a) 精确命中本轮已内联的某张图
-	for _, m := range convo {
-		for _, p := range m.ImagePaths {
-			if filepath.Clean(p) == target {
-				return true
-			}
-		}
-	}
-	// (b) 落在粘贴缓存目录内(含模型瞎猜的、甚至不存在的缓存路径)
-	if dir := tools.PasteCacheDir(); dir != "" {
-		if target == dir || strings.HasPrefix(target, dir+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
 }
 
 // priorOCRResult 在历史里查这个图片路径是否「已经 OCR 过」:命中则返回上次结果文本 + true。
@@ -232,17 +224,28 @@ func priorOCRResult(argsJSON string, convo []ChatMessage) (string, bool) {
 	return "", false
 }
 
-func ocrImageFilePath(argsJSON string) (string, error) {
+// Reserve a file immediately so aliases in the same tool batch cannot inject
+// it twice. On the next request the visible set is rebuilt from actual inputs.
+func (turn *imageTurn) reserveOCRImage(argsJSON string) (string, error) {
 	var args struct {
 		Path string `json:"path"`
 	}
 	if json.Unmarshal([]byte(argsJSON), &args) != nil || strings.TrimSpace(args.Path) == "" {
 		return "", fmt.Errorf("OCR 参数解析失败: 缺少有效图片路径")
 	}
-	img, err := tools.ReadImage(strings.TrimSpace(args.Path))
+	path := strings.TrimSpace(args.Path)
+	// Vision models sometimes guess nonexistent paths in the paste cache.
+	if tools.InPasteCache(path) {
+		return "", nil
+	}
+	img, err := turn.validator.ReadImage(path)
 	if err != nil {
 		return "", err
 	}
+	if turn.visible.contains(img.Info) {
+		return "", nil
+	}
+	turn.visible = append(turn.visible, img.Info)
 	return img.Path, nil
 }
 

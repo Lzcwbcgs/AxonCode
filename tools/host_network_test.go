@@ -23,9 +23,12 @@ func TestHostNetworkEveryHop(t *testing.T) {
 		{"public", "docs", "", 1, false},
 		{"private", "internal", "", 0, true},
 		{"mixed DNS", "mixed", "", 0, true},
-		{"redirect denied", "docs", "internal", 1, true},
-		{"redirect allowed", "docs", "other", 2, false},
-		{"same host rebind", "docs", "docs", 1, true},
+		{"redirect denied", "docs", "http://internal/next", 1, true},
+		{"credentials", "user@docs", "", 0, true},
+		{"redirect scheme", "docs", "ftp://other/next", 1, true},
+		{"redirect credentials", "docs", "http://user@other/next", 1, true},
+		{"redirect allowed", "docs", "http://other/next", 2, false},
+		{"same host rebind", "docs", "http://docs/next", 1, true},
 		{"DNS failure", "unknown", "", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,7 +69,7 @@ func TestHostNetworkEveryHop(t *testing.T) {
 						return
 					}
 					if sends.Add(1) == 1 && tc.redirect != "" {
-						fmt.Fprintf(server, "HTTP/1.1 302 Found\r\nLocation: http://%s/next\r\nContent-Length: 0\r\n\r\n", tc.redirect)
+						fmt.Fprintf(server, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n", tc.redirect)
 					} else {
 						fmt.Fprint(server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 					}
@@ -104,5 +107,31 @@ func TestHostNetworkPrivateScope(t *testing.T) {
 		if p.allows(netip.MustParseAddr(s).Unmap()) {
 			t.Errorf("allowed %s", s)
 		}
+	}
+}
+
+func TestWebToolErrors(t *testing.T) {
+	client := getBingClient()
+	t.Setenv("AXONCODE_WEB_PRIVATE_CIDRS", "bad,10.1.0.0/16")
+	denied := WebFetch(map[string]any{"url": "http://127.0.0.1/"})
+	if denied.Success || !strings.Contains(denied.Output, errNetworkDenied.Error()) || !strings.Contains(denied.Output, "AXONCODE_WEB_PRIVATE_CIDRS") {
+		t.Fatal(denied.Output)
+	}
+	original, previousWarm := client.Transport, warmed
+	t.Cleanup(func() { client.Transport = original; warmed = previousWarm })
+	warmed = map[string]bool{"cn.bing.com": true, "www.bing.com": true}
+	network := newHostNetwork()
+	client.Transport = network
+	network.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	denied = WebSearch(map[string]any{"query": "docs"})
+	if denied.Success || !strings.Contains(denied.Output, errNetworkDenied.Error()) {
+		t.Fatal(denied.Output)
+	}
+	network.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return nil, errors.New("offline") }
+	failed := WebSearch(map[string]any{"query": "docs"})
+	if failed.Success || !strings.Contains(failed.Output, "目标地址解析失败") || strings.Contains(failed.Output, errNetworkDenied.Error()) {
+		t.Fatal(failed.Output)
 	}
 }

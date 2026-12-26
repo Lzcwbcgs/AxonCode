@@ -48,7 +48,7 @@ func TestRenderImages_NeverEmptyContent(t *testing.T) {
 		ImagePaths: []string{"/definitely/not/there.png"},
 	}
 	for _, vision := range []bool{true, false} {
-		rendered, err := renderConvoImages([]ChatMessage{imageOnly}, vision)
+		rendered, err := new(imageTurn).renderConvoImages([]ChatMessage{imageOnly}, vision)
 		if err == nil {
 			t.Fatal("missing attachment must be reported")
 		}

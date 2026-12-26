@@ -54,7 +54,7 @@ func TestOcrImageFilePath(t *testing.T) {
 		{"坏 JSON", "{not json", false, ""},
 	}
 	for _, c := range cases {
-		got, err := ocrImageFilePath(c.argJSON)
+		got, err := new(imageTurn).reserveOCRImage(c.argJSON)
 		ok := err == nil
 		if ok != c.wantOK {
 			t.Errorf("%s: ok=%v want %v", c.name, ok, c.wantOK)
