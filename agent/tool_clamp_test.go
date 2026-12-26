@@ -41,7 +41,7 @@ func TestClampToolOutput_TruncatesHuge(t *testing.T) {
 	// 巨大的纯文本(非 base64,因含空格不构成连续 base64 串)应被字节上限截断。
 	in := strings.Repeat("word ", 500000) // ~2.5MB
 	got := clampToolOutput("Read", in)
-	if len(got) > maxToolOutputBytes+512 {
+	if len(got) > maxToolOutputBytes {
 		t.Fatalf("output not clamped: %d bytes", len(got))
 	}
 	if !strings.Contains(got, "已截断") {
@@ -49,6 +49,29 @@ func TestClampToolOutput_TruncatesHuge(t *testing.T) {
 	}
 	if !utf8.ValidString(got) {
 		t.Fatalf("clamped output must be valid UTF-8")
+	}
+}
+
+func TestClampToolOutput_PreservesTextAfterInvalidUTF8(t *testing.T) {
+	for _, suffix := range []string{"", strings.Repeat(" word", maxToolOutputBytes)} {
+		got := clampToolOutput("Read", "before \xff after"+suffix)
+		if !utf8.ValidString(got) || !strings.Contains(got, "before � after") {
+			t.Fatalf("expected valid output preserving text after the invalid byte, got %q", got)
+		}
+	}
+}
+
+func TestClampTurnToolOutput_PreservesTextAfterInvalidUTF8(t *testing.T) {
+	for _, suffix := range []string{"", strings.Repeat(" word", 100)} {
+		spent := maxToolOutputBytesPerTurn - 256
+		before := spent
+		got := clampTurnToolOutput("Read", "before \xff after"+suffix, &spent)
+		if !utf8.ValidString(got) || !strings.Contains(got, "before � after") {
+			t.Fatalf("expected valid output preserving text after the invalid byte, got %q", got)
+		}
+		if spent-before != len(got) || spent > maxToolOutputBytesPerTurn {
+			t.Fatalf("returned %d bytes, but spent changed from %d to %d", len(got), before, spent)
+		}
 	}
 }
 
@@ -61,34 +84,55 @@ func TestClampToolOutput_UTF8Boundary(t *testing.T) {
 	}
 }
 
+func TestClampTurnToolOutput_TightBudget(t *testing.T) {
+	const notice = "\n\n[…Bash 的工具输出已截断。请缩小范围或分批重试。]"
+	long := strings.Repeat("x", len(notice)+1)
+	for _, tc := range []struct {
+		remaining   int
+		input, want string
+	}{
+		{0, long, ""},
+		{1, long, "."},
+		{2, long, ".."},
+		{3, long, "…"},
+		{6, "0 errors in module A, 3 errors in module B", "0 e…"},
+		{10, long, "xxxxxxx…"},
+		{len(notice), long, notice},
+		{6, "中文", "中文"},
+		{6, "🙂🙂", "   …"},
+	} {
+		spent := maxToolOutputBytesPerTurn - tc.remaining
+		before := spent
+		got := clampTurnToolOutput("Bash", tc.input, &spent)
+		if got != tc.want || spent-before != len(got) || spent > maxToolOutputBytesPerTurn {
+			t.Errorf("remaining=%d: got %q (charged %d), want %q", tc.remaining, got, spent-before, tc.want)
+		}
+		if next := clampTurnToolOutput("Bash", long, &spent); next != "" {
+			t.Errorf("remaining=%d: unexpected additional result %q", tc.remaining, next)
+		}
+	}
+}
+
 func TestClampTurnToolOutput_AggregateCap(t *testing.T) {
 	// 模拟一轮里并发多条工具结果:单条都 ≤96KB(过了 clampToolOutput),
 	// 但合计要被「本轮合计上限」收口。
 	spent := 0
 	chunk := strings.Repeat("x", maxToolOutputBytes) // 单条 96KB,符合单条上限
 
-	round := 0
-	for range 10 { // 10×96KB = 960KB,远超 256KB 合计上限
+	var output strings.Builder
+	for round := 1; round <= 10; round++ { // 10×96KB = 960KB,远超 256KB 合计上限
+		before := spent
 		out := clampTurnToolOutput("Read", chunk, &spent)
-		round++
+		output.WriteString(out)
 		if !utf8.ValidString(out) {
 			t.Fatalf("第 %d 条结果应为合法 UTF-8", round)
 		}
-		if spent > maxToolOutputBytesPerTurn {
-			t.Fatalf("spent 不应超过本轮合计上限:%d > %d", spent, maxToolOutputBytesPerTurn)
+		if spent-before != len(out) || spent > maxToolOutputBytesPerTurn {
+			t.Fatalf("第 %d 条结果 %d 字节,但 spent 从 %d 变为 %d", round, len(out), before, spent)
 		}
 	}
-	// 合计真正写入历史的字节(spent)必须被压在上限内。
-	if spent > maxToolOutputBytesPerTurn {
-		t.Fatalf("本轮合计未收口:spent=%d", spent)
-	}
-	// 预算用尽后,后续结果应只剩简短占位(远小于一条 96KB)。
-	last := clampTurnToolOutput("Read", chunk, &spent)
-	if len(last) > 1024 {
-		t.Fatalf("预算用尽后应只返回简短占位,got %d bytes", len(last))
-	}
-	if !strings.Contains(last, "未计入上下文") {
-		t.Fatalf("预算用尽占位应提示未计入上下文,got %q", last)
+	if got := strings.Count(output.String(), "已截断"); got != 1 {
+		t.Fatalf("expected one truncation notice across all results, got %d", got)
 	}
 }
 
