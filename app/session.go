@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"axoncode/agent"
@@ -99,9 +98,6 @@ func (s *Service) change(op, id, title string) error {
 			return err
 		}
 		id = mgr.CurrentConversation()
-	}
-	if op != "new" && id != "default" && !slices.ContainsFunc(mgr.ListConversations(), func(c session.ConvInfo) bool { return c.ID == id }) {
-		return errors.New("unknown conversation")
 	}
 	switch op {
 	case "new":

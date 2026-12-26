@@ -2,10 +2,12 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -39,16 +41,65 @@ type convMeta struct {
 	LastSeenAt time.Time `json:"last_seen_at"`
 }
 
-// CurrentConversation 返回当前对话 id;无 current 文件 / 空 → "default"。
+const conversationLayout = "20060102-150405"
+
+// 仅接受 NewConversation 生成的时间戳和可选的同秒序号。
+func validConversationID(id string) bool {
+	if len(id) < len(conversationLayout) {
+		return false
+	}
+	if _, err := time.Parse(conversationLayout, id[:len(conversationLayout)]); err != nil {
+		return false
+	}
+	suffix := id[len(conversationLayout):]
+	if suffix == "" {
+		return true
+	}
+	if suffix[0] != '-' {
+		return false
+	}
+	n, err := strconv.Atoi(suffix[1:])
+	return err == nil && n > 0 && strconv.Itoa(n) == suffix[1:]
+}
+
+func realDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0
+}
+
+func (m *Manager) conversationDir(id string) (string, error) {
+	if id == defaultConvID {
+		return m.rootDir, nil
+	}
+	if !validConversationID(id) {
+		return "", fmt.Errorf("invalid conversation ID %q", id)
+	}
+	base := filepath.Join(m.rootDir, conversationsDir)
+	dir := filepath.Join(base, id)
+	// 父目录和直接子目录都不能是链接。
+	if !realDir(base) || !realDir(dir) {
+		return "", fmt.Errorf("conversation %q not found", id)
+	}
+	return dir, nil
+}
+
+// 指针失效时 ID 和目录一起回退，不改写磁盘。
+func (m *Manager) currentConversation() (string, string) {
+	data, err := readRegularFile(filepath.Join(m.rootDir, currentFile))
+	if err == nil {
+		id := strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+		if dir, err := m.conversationDir(id); err == nil {
+			return id, dir
+		}
+	}
+	return defaultConvID, m.rootDir
+}
+
+// CurrentConversation 返回当前对话 ID。current 缺失、不可读、内容无效或
+// 指向的对话目录已失效时返回 "default"，不改写指针文件。
 func (m *Manager) CurrentConversation() string {
-	data, err := os.ReadFile(filepath.Join(m.rootDir, currentFile))
-	if err != nil {
-		return defaultConvID
-	}
-	if id := strings.TrimSpace(string(data)); id != "" {
-		return id
-	}
-	return defaultConvID
+	id, _ := m.currentConversation()
+	return id
 }
 
 // OnDefaultConversation 当前是否为默认对话(= rootDir,升级前的老会话)。
@@ -58,105 +109,117 @@ func (m *Manager) OnDefaultConversation() bool {
 	return m.CurrentConversation() == defaultConvID
 }
 
-// resolveConvDir 按 current 指针把 convDir 定位到对应对话目录。
-// "default" / 空 / 指针失效(目录不存在)→ 一律回退 rootDir(默认对话,绝不丢老数据)。
-func (m *Manager) resolveConvDir() string {
-	id := m.CurrentConversation()
-	if id == defaultConvID {
-		return m.rootDir
-	}
-	dir := filepath.Join(m.rootDir, conversationsDir, id)
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return m.rootDir
-	}
-	return dir
-}
-
-// writeCurrent 原子写 current 指针(rootDir 级)。失败静默。
-func (m *Manager) writeCurrent(id string) {
-	path := filepath.Join(m.rootDir, currentFile)
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, []byte(id), 0o644) == nil {
-		_ = os.Rename(tmp, path)
-	}
-}
-
-// NewConversation 新建一条对话:建目录、写 conv.json、把 current 指过去、convDir 切到它。
-// 返回新对话 id。
-func (m *Manager) NewConversation() (string, error) {
-	base := time.Now().Format("20060102-150405")
-	id := base
-	dir := filepath.Join(m.rootDir, conversationsDir, id)
-	for i := 1; dirExists(dir); i++ { // 同秒撞名兜底
-		id = fmt.Sprintf("%s-%d", base, i)
-		dir = filepath.Join(m.rootDir, conversationsDir, id)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("mkdir conversation: %w", err)
+// 先持久化指针，成功后才切换读写目录。
+func (m *Manager) activate(id, dir string) error {
+	if err := writeConversationFile(m.rootDir, currentFile, []byte(id)); err != nil {
+		return err
 	}
 	m.convDir = dir
-	now := time.Now()
-	m.writeConvMeta(convMeta{CreatedAt: now, LastSeenAt: now})
-	m.writeCurrent(id)
-	return id, nil
-}
-
-// SwitchConversation 切换当前对话。id="default"/"" → 默认对话(rootDir)。
-// 目录不存在返回错误,且不改动当前状态。
-func (m *Manager) SwitchConversation(id string) error {
-	if id == "" || id == defaultConvID {
-		m.convDir = m.rootDir
-		m.writeCurrent(defaultConvID)
-		return nil
-	}
-	dir := filepath.Join(m.rootDir, conversationsDir, id)
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("conversation %q not found", id)
-	}
-	m.convDir = dir
-	m.writeCurrent(id)
 	return nil
 }
 
-// convDirByID 按 id 定位对话目录("default"/空 → rootDir,其余 → conversations/<id>)。
-func (m *Manager) convDirByID(id string) string {
-	if id == "" || id == defaultConvID {
-		return m.rootDir
+// NewConversation 创建并切换到新对话，返回格式为 YYYYMMDD-HHMMSS 的 ID。
+// 同秒重名时依次追加 -1、-2 等正整数后缀。
+func (m *Manager) NewConversation() (string, error) {
+	parent := filepath.Join(m.rootDir, conversationsDir)
+	if err := os.Mkdir(parent, 0755); err != nil && !os.IsExist(err) {
+		return "", err
 	}
-	return filepath.Join(m.rootDir, conversationsDir, id)
+	if !realDir(parent) {
+		return "", fmt.Errorf("invalid conversations directory")
+	}
+	now := time.Now()
+	base := now.Format(conversationLayout)
+	for i := 0; ; i++ {
+		id := base
+		if i > 0 {
+			id = fmt.Sprintf("%s-%d", base, i)
+		}
+		dir := filepath.Join(parent, id)
+		err := os.Mkdir(dir, 0755)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("mkdir conversation: %w", err)
+		}
+		if err = writeConvMetaTo(dir, convMeta{CreatedAt: now, LastSeenAt: now}); err == nil {
+			err = m.activate(id, dir)
+		}
+		if err != nil {
+			return "", errors.Join(err, os.RemoveAll(dir))
+		}
+		return id, nil
+	}
 }
 
-// RenameConversation 按 id 改某条对话的标题(不切换当前对话)。目录不存在返回错误。
-// 只改 title,保留 created_at / last_seen,使按创建时间排序稳定。
-func (m *Manager) RenameConversation(id, title string) error {
-	dir := m.convDirByID(id)
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("conversation %q not found", id)
+// SwitchConversation 切换到 "default" 或符合 NewConversation ID 格式的已有对话。
+// 空字符串不再代表默认对话。ID 无效、目录失效或指针写入失败时保留当前对话。
+func (m *Manager) SwitchConversation(id string) error {
+	dir, err := m.conversationDir(id)
+	if err != nil {
+		return err
 	}
-	meta := readConvMeta(dir)
+	return m.activate(id, dir)
+}
+
+// RenameConversation 修改对话标题，沿用 SwitchConversation 的 ID 规则，不切换对话。
+// 保留已有的创建和最近访问时间。元数据损坏时返回错误，不覆盖原文件。
+func (m *Manager) RenameConversation(id, title string) error {
+	dir, err := m.conversationDir(id)
+	if err != nil {
+		return err
+	}
+	meta, err := loadConvMeta(dir)
+	if err != nil {
+		return err
+	}
 	if meta.CreatedAt.IsZero() {
 		meta.CreatedAt = time.Now()
 	}
 	meta.Title = strings.TrimSpace(title)
-	m.writeConvMetaTo(dir, meta)
-	return nil
+	return writeConvMetaTo(dir, meta)
 }
 
-// DeleteConversation 按 id 删除一条对话(连目录一起删)。默认对话(rootDir)不可删。
-// 若删的是当前对话,先切回默认对话再删,避免 convDir 悬空。
+// DeleteConversation 删除符合 NewConversation ID 格式的已有对话及其目录。
+// 默认对话 "default" 不可删除。删除当前对话前先切回默认对话，
+// 若删除失败且原目录仍有效，则尝试恢复原对话指针。
 func (m *Manager) DeleteConversation(id string) error {
-	if id == "" || id == defaultConvID {
+	root, err := os.OpenRoot(m.rootDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return m.deleteConversation(id, root.RemoveAll)
+}
+
+func (m *Manager) deleteConversation(id string, removeAll func(string) error) error {
+	dir, err := m.conversationDir(id)
+	if err != nil {
+		return err
+	}
+	if id == defaultConvID {
 		return fmt.Errorf("default conversation cannot be deleted")
 	}
-	dir := filepath.Join(m.rootDir, conversationsDir, id)
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("conversation %q not found", id)
+	active := m.CurrentConversation() == id
+	if active {
+		if err := m.activate(defaultConvID, m.rootDir); err != nil {
+			return err
+		}
 	}
-	if m.CurrentConversation() == id {
+	if err := removeAll(filepath.Join(conversationsDir, id)); err != nil {
+		// 删除失败且原目录仍存在时恢复指针。
+		if active {
+			if _, checkErr := m.conversationDir(id); checkErr == nil {
+				return errors.Join(err, m.activate(id, dir))
+			}
+		}
+		return err
+	}
+	if m.convDir == dir {
 		m.convDir = m.rootDir
-		m.writeCurrent(defaultConvID)
 	}
-	return os.RemoveAll(dir)
+	return nil
 }
 
 // SetConvTitle 设置/刷新当前对话标题(由 TUI 取首条用户消息设),并更新 last_seen。
@@ -183,8 +246,8 @@ func (m *Manager) TouchConv() {
 // ConvTitle 返回当前对话已存的标题(空串表示未设)。
 func (m *Manager) ConvTitle() string { return readConvMeta(m.convDir).Title }
 
-// ListConversations 列出本 workspace 的所有对话:默认对话(rootDir 有 history.gob 才算)+
-// conversations/* 各条。按 last_seen 倒序(最近在前)。
+// ListConversations 按最近访问时间倒序列出有历史记录的默认对话和可管理的子对话。
+// 忽略不符合 NewConversation ID 格式的目录和符号链接。
 func (m *Manager) ListConversations() []ConvInfo {
 	cur := m.CurrentConversation()
 	var out []ConvInfo
@@ -194,15 +257,19 @@ func (m *Manager) ListConversations() []ConvInfo {
 		out = append(out, m.convInfoFor(defaultConvID, m.rootDir, cur))
 	}
 	// 非默认对话
-	entries, _ := os.ReadDir(filepath.Join(m.rootDir, conversationsDir))
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	base := filepath.Join(m.rootDir, conversationsDir)
+	if realDir(base) {
+		entries, _ := os.ReadDir(base)
+		for _, e := range entries {
+			id := e.Name()
+			if !e.IsDir() || id == defaultConvID {
+				continue
+			}
+			if dir, err := m.conversationDir(id); err == nil {
+				out = append(out, m.convInfoFor(id, dir, cur))
+			}
 		}
-		id := e.Name()
-		out = append(out, m.convInfoFor(id, filepath.Join(m.rootDir, conversationsDir, id), cur))
 	}
-
 	sort.Slice(out, func(i, j int) bool { return out[i].LastSeenAt.After(out[j].LastSeenAt) })
 	return out
 }
@@ -229,24 +296,55 @@ func (m *Manager) convInfoFor(id, dir, cur string) ConvInfo {
 	return ci
 }
 
-// writeConvMeta 原子写当前 convDir 的 conv.json。
-func (m *Manager) writeConvMeta(meta convMeta) { m.writeConvMetaTo(m.convDir, meta) }
+func (m *Manager) writeConvMeta(meta convMeta) { _ = writeConvMetaTo(m.convDir, meta) }
 
-// writeConvMetaTo 原子写指定目录的 conv.json(供按 id 重命名等不切当前对话的操作)。
-func (m *Manager) writeConvMetaTo(dir string, meta convMeta) {
-	data, _ := json.MarshalIndent(meta, "", "  ")
-	path := filepath.Join(dir, convMetaFile)
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		_ = os.Rename(tmp, path)
+func writeConvMetaTo(dir string, meta convMeta) error {
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
 	}
+	return writeConversationFile(dir, convMetaFile, data)
+}
+
+func writeConversationFile(dir, name string, data []byte) error {
+	f, err := os.CreateTemp(dir, name+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, name))
+}
+
+func readRegularFile(path string) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	return os.ReadFile(path)
+}
+
+func loadConvMeta(dir string) (convMeta, error) {
+	var meta convMeta
+	data, err := readRegularFile(filepath.Join(dir, convMetaFile))
+	if os.IsNotExist(err) {
+		return meta, nil
+	}
+	if err != nil {
+		return meta, err
+	}
+	err = json.Unmarshal(data, &meta)
+	return meta, err
 }
 
 func readConvMeta(dir string) convMeta {
-	var meta convMeta
-	if data, err := os.ReadFile(filepath.Join(dir, convMetaFile)); err == nil {
-		_ = json.Unmarshal(data, &meta)
-	}
+	meta, _ := loadConvMeta(dir)
 	return meta
 }
 

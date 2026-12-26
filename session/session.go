@@ -164,8 +164,7 @@ func New(workspace string) (*Manager, error) {
 	}
 
 	m := &Manager{workspace: abs, sessionID: sid, rootDir: root}
-	m.convDir = root               // 安全默认:即"默认对话"=rootDir(老数据原地)
-	m.convDir = m.resolveConvDir() // 按 current 指针定位当前对话(见 conversation.go)
+	_, m.convDir = m.currentConversation()
 	m.touchMeta()
 	return m, nil
 }
