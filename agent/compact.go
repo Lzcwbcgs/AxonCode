@@ -29,9 +29,12 @@ var ErrCompactTooFewTurns = errors.New("对话轮数不足,无需压缩")
 var ErrInvalidSummary = errors.New("压缩摘要无效")
 
 // 只在判定正文时剥离引用和列表标记，保留原摘要的排版。
-var summaryPrefix = regexp.MustCompile(`^(?:>[\s\p{Z}]*|(?:[-+*]|[0-9]+[.)])[\s\p{Z}]+)+`)
-var summaryMode = regexp.MustCompile(`^[\p{P}\p{S}\p{Z}\s\p{Cf}]*最后模式[\p{Z}\s*_~\x60]*[:：]`)
-var summaryHeading = regexp.MustCompile(`^#{1,6}[\s\p{Z}]`)
+var summaryPrefix = regexp.MustCompile(`^(?:>[\s\p{Z}]*|(?:[-+*]|[0-9]+[.)、])(?:[\s\p{Z}]+|$))+`)
+
+// summaryText 去掉两端的空白和标记。保留正文内部的标点，例如 N/A 中的斜杠。
+func summaryText(line string) string {
+	return strings.TrimFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+}
 
 // ValidateSummary 检查摘要是否有正文，同时识别模式行。旧版影子摘要可能只有模式行。
 func ValidateSummary(summary string) (hasMode bool, err error) {
@@ -39,12 +42,23 @@ func ValidateSummary(summary string) (hasMode bool, err error) {
 	for line := range strings.Lines(summary) {
 		line = strings.TrimSpace(line)
 		line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
-		switch {
-		case summaryMode.MatchString(line):
-			hasMode = true
-		case summaryHeading.MatchString(line), strings.HasPrefix(line, "```"), strings.HasPrefix(line, "~~~"):
-			// 标题、围栏（包括语言标记）本身不能替代历史。
-		case strings.IndexFunc(line, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0:
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			continue
+		}
+
+		// 模板允许分节标题独占一行，也允许模型把正文直接写在标题后面。
+		label, value, _ := strings.Cut(strings.Replace(line, "：", ":", 1), ":")
+		switch summaryText(label) {
+		case "最后模式":
+			hasMode = hasMode || summaryText(value) != ""
+			continue
+		case "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
+			line = strings.TrimSpace(value)
+			line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
+		}
+		// 只过滤独立占位词，不对有效短句设置最小字数。
+		text := summaryText(line)
+		if text != "" && text != "无" && !strings.EqualFold(text, "N/A") {
 			hasBody = true
 		}
 	}

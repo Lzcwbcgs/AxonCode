@@ -43,6 +43,7 @@ func TestCompressionCheckpointReload(t *testing.T) {
 			{"tool", `{"tool_calls":[{"id":"x"}]}`, false, false},
 			{"formatted mode", `{"content":"- **最后模式** : auto"}`, false, false},
 			{"automatic", `{"content":null}`, false, true},
+			{"placeholders", `{"content":"## 任务目标：无\n## 当前进度：N/A\n1.\n最后模式: plan"}`, false, false},
 			{"valid", `{"content":"updated checkpoint"}`, true, false},
 		} {
 			t.Run(fmt.Sprintf("warm=%t/%s", warm, tc.name), func(t *testing.T) {

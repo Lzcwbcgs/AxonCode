@@ -446,16 +446,47 @@ func CallWithTools(ctx context.Context, apiKey, baseURL, modelID string, convo [
 func rejectsToolChoice(body []byte) bool {
 	var result struct {
 		Message string
-		Error   struct{ Param, Message string }
+		Error   json.RawMessage
+		Detail  json.RawMessage
 	}
-	if json.Unmarshal(body, &result) == nil {
-		if result.Error.Param != "" {
-			return result.Error.Param == "tool_choice"
+	if json.Unmarshal(body, &result) != nil {
+		return bytes.Contains(bytes.ToLower(body), []byte("tool_choice"))
+	}
+	mentionsChoice := func(s string) bool { return strings.Contains(strings.ToLower(s), "tool_choice") }
+	var diagnostic struct{ Param, Message string }
+	if len(result.Error) > 0 {
+		if json.Unmarshal(result.Error, &diagnostic) != nil {
+			// 部分服务直接把错误消息放在 error 字符串中。
+			_ = json.Unmarshal(result.Error, &diagnostic.Message)
 		}
-		return strings.Contains(strings.ToLower(result.Error.Message), "tool_choice") ||
-			strings.Contains(strings.ToLower(result.Message), "tool_choice")
+		if diagnostic.Param != "" {
+			return diagnostic.Param == "tool_choice"
+		}
 	}
-	return bytes.Contains(bytes.ToLower(body), []byte("tool_choice"))
+	if mentionsChoice(diagnostic.Message) || mentionsChoice(result.Message) {
+		return true
+	}
+	if len(result.Detail) == 0 {
+		return false
+	}
+
+	// detail 既可能是纯文本，也可能是一组字段校验错误。忽略 input 中回显的请求。
+	var detail string
+	if json.Unmarshal(result.Detail, &detail) == nil {
+		return mentionsChoice(detail)
+	}
+	var fields []struct {
+		Loc []any
+		Msg string
+	}
+	if json.Unmarshal(result.Detail, &fields) == nil {
+		for _, field := range fields {
+			if slices.Contains(field.Loc, any("tool_choice")) || mentionsChoice(field.Msg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) (string, error) {
@@ -499,11 +530,13 @@ func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) 
 	if len(msg.ToolCalls) > 0 || (len(msg.FunctionCall) > 0 && string(msg.FunctionCall) != "null") {
 		return "", fmt.Errorf("%w: 返回了工具调用", errInvalidTextResponse)
 	}
-	// 兼容省略结束原因的旧端点；显式的非正常结束不能作为完整摘要。
-	if choice.FinishReason != "" && choice.FinishReason != "stop" {
+	// 兼容省略结束原因及透传正常结束标记的端点。未知标记无法确认摘要完整。
+	switch choice.FinishReason {
+	case "", "stop", "end_turn", "stop_sequence":
+		return msg.Content, nil
+	default:
 		return "", fmt.Errorf("%w: finish_reason=%s", errInvalidTextResponse, choice.FinishReason)
 	}
-	return msg.Content, nil
 }
 
 // MarshalToolSpecs 把工具 specs 序列化成 JSON 字符串,供快照持久化(逐字节)。
