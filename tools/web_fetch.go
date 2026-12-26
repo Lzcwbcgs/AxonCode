@@ -106,7 +106,7 @@ func fetchURL(rawURL string) (string, string, string, error) {
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
-	client := &http.Client{Timeout: fetchTimeout}
+	client := &http.Client{Timeout: fetchTimeout, Transport: newHostNetwork()}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", "", err

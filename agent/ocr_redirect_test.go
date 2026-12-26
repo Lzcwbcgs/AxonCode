@@ -1,18 +1,29 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"axoncode/tools"
 )
 
 // TestOcrImageFilePath 验证 #194 的判定:OCR 的 path 指向真实本地图片文件才命中,
 // 不存在 / 目录 / 非图片扩展名 / 坏 JSON 一律不命中。
 func TestOcrImageFilePath(t *testing.T) {
 	dir := t.TempDir()
+	tools.SetSandboxWorkspace(dir)
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
 	img := filepath.Join(dir, "pic.png")
-	if err := os.WriteFile(img, []byte("\x89PNG"), 0o644); err != nil {
+	if err := os.WriteFile(img, buf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	txt := filepath.Join(dir, "note.txt")
@@ -43,7 +54,8 @@ func TestOcrImageFilePath(t *testing.T) {
 		{"坏 JSON", "{not json", false, ""},
 	}
 	for _, c := range cases {
-		got, ok := ocrImageFilePath(c.argJSON)
+		got, err := ocrImageFilePath(c.argJSON)
+		ok := err == nil
 		if ok != c.wantOK {
 			t.Errorf("%s: ok=%v want %v", c.name, ok, c.wantOK)
 			continue

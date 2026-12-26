@@ -21,9 +21,9 @@ func ImgOCR(args map[string]any) ToolResult {
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
 	}
-	abs, err := filepath.Abs(path)
+	img, err := ReadImage(path)
 	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("路径错误: %v", err), Success: false}
+		return ToolResult{Output: err.Error(), Success: false}
 	}
 
 	engine := ocr.Global()
@@ -37,7 +37,7 @@ func ImgOCR(args map[string]any) ToolResult {
 		}
 	}
 
-	text, err := engine.RecognizeText(abs)
+	text, err := engine.RecognizeImageText(img.Decoded)
 	if err != nil {
 		return ToolResult{Output: fmt.Sprintf("OCR 失败: %v", err), Success: false}
 	}

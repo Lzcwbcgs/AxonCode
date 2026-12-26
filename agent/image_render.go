@@ -3,7 +3,7 @@ package agent
 import (
 	"encoding/base64"
 	"encoding/json"
-	"os"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -32,23 +32,24 @@ const (
 //
 // 入口路由和中途 SwitchModel 都走这里 —— 同一条带图消息,发给视觉模型是 base64、发给非视觉模型
 // 是路径+OCR,所以模型中途从视觉切到非视觉也不会因带着 base64 被 4xx 拒掉。
-func renderConvoImages(convo []ChatMessage, vision bool) []ChatMessage {
+func renderConvoImages(convo []ChatMessage, vision bool) ([]ChatMessage, error) {
 	out := make([]ChatMessage, len(convo))
 	for i, m := range convo {
-		switch {
-		case len(m.ImagePaths) > 0 && vision:
-			out[i] = renderImageVision(m)
-		case len(m.ImagePaths) > 0:
-			out[i] = renderImageOCR(m)
-		case !vision && hasImageParts(m):
-			// 铁律兜底:消息里带着(来历不明的)base64 图片 part,但当轮模型不支持视觉 →
-			// 一律剥成纯文本。非视觉模型永远收不到图片,从根上杜绝 "no image input" 404。
-			out[i] = stripImageParts(m)
-		default:
+		if len(m.ImagePaths) == 0 {
+			if !vision && hasImageParts(m) {
+				m = stripImageParts(m)
+			}
 			out[i] = m
+			continue
+		}
+		rendered, err := renderImages(m, vision)
+		out[i] = rendered
+		// An expired historical attachment must not prevent future turns.
+		if err != nil && i == len(convo)-1 {
+			return out, err
 		}
 	}
-	return out
+	return out, nil
 }
 
 // hasImageParts 判断消息的 ContentParts 里有没有图片(image_url)part。
@@ -89,98 +90,66 @@ func stripImageParts(m ChatMessage) ChatMessage {
 	}
 }
 
-// renderImageVision:**图文交错**——把文本在每个 [Image #N] 处切开,图片就插在它被引用的位置。
-// 这样 "请比较[Image #1]和[Image #2]的区别" 里图1/图2 各就各位,模型不会错配;句子也不被切碎。
-// "无需 OCR、直接看图" 的提醒**永远追加在最后**(模型最后读到 → 最显著),不参与交错。
-// 越界的占位符静默跳过;没被占位符引用到的挂图兜底追加到末尾(不丢图);
-// 一张图都读不出来则退回原文本。
-func renderImageVision(m ChatMessage) ChatMessage {
-	parts := make([]ContentPart, 0, len(m.ImagePaths)+2)
-	used := make([]bool, len(m.ImagePaths))
-
-	// 按 [Image #N] 出现位置把 Content 切成 文本段 / 图片 交替
-	locs := imagePlaceholderRe.FindAllStringSubmatchIndex(m.Content, -1)
-	prev := 0
-	for _, loc := range locs {
-		if seg := strings.TrimSpace(m.Content[prev:loc[0]]); seg != "" {
+// Read each attachment at its first reference. Unreferenced images follow the text.
+// Failed paths never appear in the model input, including after a vision downgrade.
+func renderImages(m ChatMessage, vision bool) (ChatMessage, error) {
+	var parts []ContentPart
+	var text strings.Builder
+	var firstErr error
+	seen := make(map[string]bool)
+	attached := false
+	addText := func(seg string) {
+		if !vision {
+			text.WriteString(seg)
+			return
+		}
+		if seg = strings.TrimSpace(seg); seg != "" {
 			parts = append(parts, ContentPart{Type: "text", Text: seg})
 		}
+	}
+	attach := func(idx int) {
+		path := filepath.Clean(m.ImagePaths[idx])
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		img, err := tools.ReadImage(path)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("图片 #%d: %w", idx+1, err)
+			}
+			addText("[图片不可用]")
+			return
+		}
+		attached = true
+		if !vision {
+			addText(" " + img.Path + " ")
+			return
+		}
+		url := "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
+		parts = append(parts, ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: url}})
+	}
+	prev := 0
+	for _, loc := range imagePlaceholderRe.FindAllStringSubmatchIndex(m.Content, -1) {
+		addText(m.Content[prev:loc[0]])
 		prev = loc[1]
 		idx, _ := strconv.Atoi(m.Content[loc[2]:loc[3]])
 		if idx >= 1 && idx <= len(m.ImagePaths) {
-			if part := imagePartFromPath(m.ImagePaths[idx-1]); part != nil {
-				parts = append(parts, *part)
-				used[idx-1] = true
-			}
+			attach(idx - 1)
 		}
 	}
-	// 末尾残余文本
-	if seg := strings.TrimSpace(m.Content[prev:]); seg != "" {
-		parts = append(parts, ContentPart{Type: "text", Text: seg})
+	addText(m.Content[prev:])
+	for i := range m.ImagePaths {
+		attach(i)
 	}
-	// 没被占位符引用到的图(比如用户删了占位符)兜底追加,别丢图
-	for i, p := range m.ImagePaths {
-		if used[i] {
-			continue
-		}
-		if part := imagePartFromPath(p); part != nil {
-			parts = append(parts, *part)
-		}
+	if !attached {
+		return ChatMessage{Role: m.Role, Content: strings.TrimSpace(m.Content + " [图片不可用]")}, firstErr
 	}
-
-	// 一张图都没成功读出 → 退回原文本(纯文)
-	hasImg := false
-	for _, p := range parts {
-		if p.Type == "image_url" {
-			hasImg = true
-			break
-		}
+	if !vision {
+		return ChatMessage{Role: m.Role, Content: strings.TrimSpace(text.String()) + "\n\n" + nonVisionReminder}, firstErr
 	}
-	if !hasImg {
-		// 同上:贴图不打字 + 图全读不出来 → Content 为空 → 空 user 消息 → 400。
-		text := m.Content
-		if strings.TrimSpace(text) == "" {
-			text = nonVisionReminder
-		}
-		return ChatMessage{Role: m.Role, Content: text}
-	}
-
-	// 提醒压在最后
-	parts = append(parts, ContentPart{Type: "text", Text: visionReminder})
-	return ChatMessage{Role: m.Role, ContentParts: parts}
-}
-
-// imagePartFromPath 读图编 base64,返回一个 image_url part;读不到(被清理/路径失效)返回 nil。
-func imagePartFromPath(path string) *ContentPart {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	url := "data:" + imageMimeByExt(path) + ";base64," + base64.StdEncoding.EncodeToString(data)
-	return &ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: url}}
-}
-
-// renderImageOCR:非视觉模型看不到图。把 [Image #N] 替换成图片绝对路径,并在尾部追加提醒,
-// 显式要求"调 OCR 按路径识别、别凭空猜"——之前只塞路径靠模型自觉,结果它不调还拿旧上下文幻觉
-// (切到 pro 后没 OCR 却编出别的图标)。提醒语对每条带图消息都加(位置无关),保历史渲染稳定、缓存不 miss。
-func renderImageOCR(m ChatMessage) ChatMessage {
-	replaced := imagePlaceholderRe.ReplaceAllStringFunc(m.Content, func(match string) string {
-		sub := imagePlaceholderRe.FindStringSubmatch(match)
-		if len(sub) < 2 {
-			return match
-		}
-		idx, _ := strconv.Atoi(sub[1])
-		if idx < 1 || idx > len(m.ImagePaths) {
-			return match
-		}
-		return m.ImagePaths[idx-1]
-	})
-	if strings.TrimSpace(replaced) != "" {
-		replaced += "\n\n" + nonVisionReminder
-	} else {
-		replaced = nonVisionReminder
-	}
-	return ChatMessage{Role: m.Role, Content: replaced}
+	addText(visionReminder)
+	return ChatMessage{Role: m.Role, ContentParts: parts}, firstErr
 }
 
 // ocrTargetsInlinedImage 判断(对视觉模型而言)这次 OCR 调用是不是在"绕路 OCR 它本可直接看的图"。
@@ -263,35 +232,18 @@ func priorOCRResult(argsJSON string, convo []ChatMessage) (string, bool) {
 	return "", false
 }
 
-// imageFileExtRe 匹配图片文件扩展名(结尾)。
-var imageFileExtRe = regexp.MustCompile(`(?i)\.(?:png|jpe?g|gif|webp|bmp)$`)
-
-// ocrImageFilePath 解析 OCR 调用的 path 参数,若它指向一个"真实存在的本地图片文件",
-// 返回其绝对路径 + true;否则返回 "", false。
-//
-// 用途(issue #194):视觉模型对一张外部图片路径调 OCR 时,本地 OCR 精度不如模型多模态。
-// 命中即改为把该图内联进对话让模型直接看(见 llm.go case "OCR"),不跑本地 OCR。
-// 只认扩展名为常见图片格式、且 os.Stat 确认存在的普通文件 —— 不存在 / 目录一律不命中。
-func ocrImageFilePath(argsJSON string) (string, bool) {
+func ocrImageFilePath(argsJSON string) (string, error) {
 	var args struct {
 		Path string `json:"path"`
 	}
-	if json.Unmarshal([]byte(argsJSON), &args) != nil {
-		return "", false
+	if json.Unmarshal([]byte(argsJSON), &args) != nil || strings.TrimSpace(args.Path) == "" {
+		return "", fmt.Errorf("OCR 参数解析失败: 缺少有效图片路径")
 	}
-	p := strings.TrimSpace(args.Path)
-	if p == "" || !imageFileExtRe.MatchString(p) {
-		return "", false
-	}
-	abs, err := filepath.Abs(p)
+	img, err := tools.ReadImage(strings.TrimSpace(args.Path))
 	if err != nil {
-		return "", false
+		return "", err
 	}
-	info, err := os.Stat(abs)
-	if err != nil || info.IsDir() {
-		return "", false
-	}
-	return abs, true
+	return img.Path, nil
 }
 
 // isImageInputUnsupported 判断错误是否是"该端点/模型不接受图片输入"(发了 base64 才会撞)。
@@ -308,18 +260,4 @@ func isImageInputUnsupported(err error) bool {
 	}
 	return strings.Contains(s, "image") &&
 		(strings.Contains(s, "not support") || strings.Contains(s, "no endpoints") || strings.Contains(s, "unsupported"))
-}
-
-// imageMimeByExt 按扩展名给出 data URL 的 MIME;粘贴落盘是 PNG,未知一律按 png 兜底。
-func imageMimeByExt(path string) string {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".gif":
-		return "image/gif"
-	case ".webp":
-		return "image/webp"
-	default:
-		return "image/png"
-	}
 }

@@ -18,6 +18,7 @@ require (
 	github.com/odvcencio/gotreesitter v0.48.1
 	github.com/sourcegraph/jsonrpc2 v0.2.1
 	github.com/tiktoken-go/tokenizer v0.7.0
+	golang.org/x/image v0.38.0
 	golang.org/x/sys v0.47.0
 	golang.org/x/text v0.37.0
 	golang.org/x/tools v0.45.0

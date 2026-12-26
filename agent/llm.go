@@ -772,7 +772,11 @@ func StartStream(
 			// 只渲染发出去的副本,convo 规范形态(只存路径)不变。
 			// 渲染后的副本才是真正发出的输入 —— max_tokens 夹取按它估算(渲染会追加 OCR 文本等,
 			// 比规范 convo 大;按规范估会低估输入、夹不住,仍可能爆窗)。
-			rendered := renderConvoImages(renderWorkingMode(convo, workingMode), currentEntry.Vision)
+			rendered, imageErr := renderConvoImages(renderWorkingMode(convo, workingMode), currentEntry.Vision)
+			if imageErr != nil {
+				ch <- StreamErrMsg{imageErr}
+				return
+			}
 			// 输入把输出预算挤没了:再发也只能吐几个 token 就停,表现为"一执行就自己停下来、
 			// 工具怎么调都失败"。这是压缩没能把上下文降下来的下游症状,而夹取本身是静默的 ——
 			// 出声一次,把症状和真因接上,别让用户对着"莫名其妙停住"干瞪眼(issue #232)。
@@ -794,7 +798,11 @@ func StartStream(
 			if err != nil && isImageInputUnsupported(err) {
 				currentEntry.Vision = false
 				ch <- VisionUnsupportedMsg{Model: currentEntry.Model, BaseURL: currentEntry.BaseURL}
-				rendered := renderConvoImages(renderWorkingMode(convo, workingMode), false)
+				rendered, imageErr := renderConvoImages(renderWorkingMode(convo, workingMode), false)
+				if imageErr != nil {
+					ch <- StreamErrMsg{imageErr}
+					return
+				}
 				maxTokens = clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered)
 				assistantContent, reasoning, toolCalls, finishReason, usage, err = streamOnce(
 					ctx,
@@ -1074,7 +1082,16 @@ func StartStream(
 							Output:  "这张图之前已经 OCR 过了,结果是:\n" + prev + "\n\n请勿对同一张图重复 OCR。若仍需要图中信息,请直接询问用户图里写了什么,或让用户改用支持视觉的模型。",
 							Success: false,
 						}
-					} else if img, ok := ocrImageFilePath(tc.Function.Arguments); currentEntry.Vision && ok {
+					} else if currentEntry.Vision {
+						img, imageErr := ocrImageFilePath(tc.Function.Arguments)
+						if imageErr != nil {
+							result = tools.ToolResult{Output: imageErr.Error()}
+							break
+						}
+						if slices.Contains(pendingImageInjects, img) {
+							result = tools.ToolResult{Output: "该图片已在本轮附加。"}
+							break
+						}
 						// 视觉模型对一张真实存在的外部图片调 OCR:本地 OCR 精度不如模型多模态(issue #194)。
 						// 不跑本地 OCR,改为把该图内联进对话 —— 下方在 tc 循环收尾处追加一条带该图的 user 消息
 						// (ImagePaths,交给 renderConvoImages 下一轮按能力渲染成 base64),让模型直接看图作答。
