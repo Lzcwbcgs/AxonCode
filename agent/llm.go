@@ -384,6 +384,7 @@ type UsageMsg struct {
 }
 
 type sseChunk struct {
+	Error   json.RawMessage `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content          string     `json:"content"`
@@ -775,15 +776,15 @@ func StartStream(
 			// 输入把输出预算挤没了:再发也只能吐几个 token 就停,表现为"一执行就自己停下来、
 			// 工具怎么调都失败"。这是压缩没能把上下文降下来的下游症状,而夹取本身是静默的 ——
 			// 出声一次,把症状和真因接上,别让用户对着"莫名其妙停住"干瞪眼(issue #232)。
-			if avail := clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered); !budgetWarned &&
-				currentEntry.MaxTokens > 0 && currentEntry.ContextWindow > 0 && avail < minUsefulOutputTokens {
+			maxTokens := clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered)
+			if !budgetWarned && currentEntry.MaxTokens > 0 && currentEntry.ContextWindow > 0 && maxTokens < minUsefulOutputTokens {
 				budgetWarned = true
-				ch <- OutputBudgetLowMsg{Available: avail}
+				ch <- OutputBudgetLowMsg{Available: maxTokens}
 			}
 			assistantContent, reasoning, toolCalls, finishReason, usage, err := streamOnce(
 				ctx,
 				currentEntry.APIKey, currentEntry.BaseURL, currentEntry.Model,
-				rendered, clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered), toolSpecs,
+				rendered, maxTokens, toolSpecs,
 				currentEntry.ReasoningEffort, currentEntry.Thinking,
 				ch,
 			)
@@ -794,10 +795,11 @@ func StartStream(
 				currentEntry.Vision = false
 				ch <- VisionUnsupportedMsg{Model: currentEntry.Model, BaseURL: currentEntry.BaseURL}
 				rendered := renderConvoImages(renderWorkingMode(convo, workingMode), false)
+				maxTokens = clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered)
 				assistantContent, reasoning, toolCalls, finishReason, usage, err = streamOnce(
 					ctx,
 					currentEntry.APIKey, currentEntry.BaseURL, currentEntry.Model,
-					rendered, clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered), toolSpecs,
+					rendered, maxTokens, toolSpecs,
 					currentEntry.ReasoningEffort, currentEntry.Thinking,
 					ch,
 				)
@@ -816,11 +818,7 @@ func StartStream(
 				lastPromptTokens = usage.PromptTokens // 供下一轮判断是否触发循环内 auto-compact
 			}
 
-			// 截断判定双信号(后端可能不给 finish_reason,尤其代理/自建池子):
-			// finish_reason==length 或 生成 token 撞上 max_tokens 上限。
-			// 提前算 —— 下面 tool_call 截断分支也要用它。
-			truncated := finishReason == "length" ||
-				(usage != nil && currentEntry.MaxTokens > 0 && usage.CompletionTokens >= currentEntry.MaxTokens)
+			truncated := streamTruncated(finishReason, usage, maxTokens)
 
 			// --- 落历史前拦截两类"看似正常结束、实为异常"的响应(issue #169)---
 			// 分类见 classifyStreamResult;两类都不落这条 assistant 进历史,催模型自愈,
@@ -1171,6 +1169,11 @@ const (
 	outcomeEmpty                              // 空响应:催重试
 )
 
+// 部分代理不发 finish_reason，用本次请求实际发送的 max_tokens 兜底。
+func streamTruncated(finishReason string, usage *UsageInfo, maxTokens int) bool {
+	return finishReason == "length" || (usage != nil && maxTokens > 0 && usage.CompletionTokens >= maxTokens)
+}
+
 // classifyStreamResult 分类一次 stream 结果。纯函数,便于单测。
 //   - tool_call 被截断(truncated 且有 tool_calls):arguments 残缺,执行必失败并诱发死循环。
 //   - 空响应(无 tool_calls 且 content / reasoning 全空):供应商返回了空。
@@ -1507,8 +1510,9 @@ func streamAttempt(
 		inReasoning      bool
 		toolBuf          = map[int]*ToolCall{}
 		sawDone          bool
+		unknownFinish    string     // 保留首次未知原因，后续 stop 或 [DONE] 不能确认这批工具调用
 		lastUsage        *UsageInfo // stream_options.include_usage 会在最后 chunk 返回 usage
-		finishReason     string     // 最后一个非空 finish_reason("stop"/"length"/"tool_calls"…),供主循环判断截断
+		finishReason     string     // 非空 finish_reason，保留已收到的 length 供调用方判断截断
 	)
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -1546,11 +1550,13 @@ func streamAttempt(
 			chunk.Usage.normalize() // 统一各供应商的缓存命中口径(mimo 等走 prompt_tokens_details)
 			lastUsage = chunk.Usage
 		}
+		// 流中错误可能只有顶层 error，没有 choices，后续 [DONE] 不能将它变成成功。
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
+				fmt.Errorf("流式响应中服务端返回错误: %s", chunk.Error)
+		}
 		if len(chunk.Choices) == 0 {
 			continue
-		}
-		if fr := chunk.Choices[0].FinishReason; fr != nil && *fr != "" {
-			finishReason = *fr
 		}
 		delta := chunk.Choices[0].Delta
 
@@ -1566,6 +1572,22 @@ func streamAttempt(
 			ch <- TokenMsg(delta.Content)
 		}
 		_ = inReasoning // 仅用于 reasoning/content 切换语义,保留变量便于将来加 boundary 处理
+		if fr := chunk.Choices[0].FinishReason; fr != nil && *fr != "" {
+			switch *fr {
+			case "error", "content_filter":
+				return contentBuilder.String(), reasoningBuilder.String(), nil, *fr, lastUsage,
+					fmt.Errorf("流式响应异常结束: finish_reason=%s", *fr)
+			case "stop", "tool_calls", "function_call", "length":
+				// length 交给调用方的截断重试逻辑处理。
+			default:
+				if unknownFinish == "" {
+					unknownFinish = *fr
+				}
+			}
+			if finishReason != "length" {
+				finishReason = *fr
+			}
+		}
 		for _, tc := range delta.ToolCalls {
 			cur, ok := toolBuf[tc.Index]
 			if !ok {
@@ -1596,11 +1618,16 @@ func streamAttempt(
 	if err := scanner.Err(); err != nil {
 		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage, err
 	}
-	// 有的端点只发 finish_reason 或 [DONE]。两个结束信号都没收到时,
-	// 即使 HTTP 正常读到 EOF,也不能把可能只拼了一半的工具调用交给上层。
-	if len(toolBuf) > 0 && !sawDone && finishReason == "" {
-		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
-			fmt.Errorf("工具调用尚未完成，流式响应提前结束: %w", io.ErrUnexpectedEOF)
+	if len(toolBuf) > 0 {
+		if unknownFinish != "" {
+			return contentBuilder.String(), reasoningBuilder.String(), nil, unknownFinish, lastUsage,
+				fmt.Errorf("工具调用未确认，未知的 finish_reason=%q: %w", unknownFinish, io.ErrUnexpectedEOF)
+		}
+		// 仅在端点省略 finish_reason 时，允许单独的 [DONE] 确认调用。
+		if finishReason == "" && !sawDone {
+			return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage,
+				fmt.Errorf("工具调用尚未完成，流式响应提前结束: %w", io.ErrUnexpectedEOF)
+		}
 	}
 
 	// 按 index 升序拼装最终 tool_calls。
