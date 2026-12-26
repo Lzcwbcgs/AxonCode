@@ -2,9 +2,10 @@ package skill
 
 import (
 	"embed"
-	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 )
 
 //go:embed skills/*
@@ -68,6 +69,14 @@ func BuiltinNames() map[string]bool {
 	return out
 }
 
+// IsBuiltin 统一界面与删除操作的保护规则。Windows 和 macOS 默认不区分文件名大小写。
+func IsBuiltin(name string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		name = strings.ToLower(name)
+	}
+	return BuiltinNames()[name]
+}
+
 // BuiltinSkills 是内置 skill 的「专门加载函数」:从 embed 直接把所有内置 skill 读进内存,
 // 完全不落盘。Loader 通过它把内置 skill 并入发现结果,从而:
 //   - 内置 skill 与 ~/.axoncode/skills 下的用户 skill 分离,互不污染、各自好管理;
@@ -109,25 +118,29 @@ func BuiltinSkills() []Skill {
 //     (说明从没抽取过,或已清理过;避免误删用户后来同名建的 skill)。
 //   - 删除目标:**显式常量清单 builtinSkillNames**(只删名字落在这个内置集合里的目录;
 //     用户自定义 skill 不同名,绝不触碰)。
-//   - 删完移除两个标记文件 → 本函数对同一目录只实际生效一次,之后是无副作用的 no-op。
+//   - 无法验证的残缺副本和链接保留在原处，需用户检查后手动处理。
+//     仍移除迁移标记，避免下次启动重试时误删用户新建的同名技能。
 //     这也保证清理后用户仍能在 ~/.axoncode/skills/ 放同名 skill 覆盖内置(不会再被删)。
 func CleanupExtractedBuiltins(home string) {
 	dest := filepath.Join(home, ".axoncode", "skills")
-	manifestPath := filepath.Join(dest, manifestFile)
-	versionPath := filepath.Join(dest, versionFile)
-
-	_, mErr := os.Stat(manifestPath)
-	_, vErr := os.Stat(versionPath)
-	if mErr != nil && vErr != nil {
-		return // 无旧抽取痕迹,无需清理
+	root, err := openSkillRoot(dest)
+	if err != nil {
+		return
 	}
-
+	defer root.Close()
+	marker := func(name string) bool {
+		fi, err := root.Lstat(name)
+		return err == nil && fi.Mode().IsRegular()
+	}
+	if !marker(manifestFile) && !marker(versionFile) {
+		return
+	}
 	for _, name := range builtinSkillNames {
-		if name == "" || !safeName.MatchString(name) {
-			continue // 防越界:只动合法名字的目录
-		}
-		_ = os.RemoveAll(filepath.Join(dest, name))
+		_ = removeSkill(root, name)
 	}
-	_ = os.Remove(manifestPath)
-	_ = os.Remove(versionPath)
+	for _, name := range []string{manifestFile, versionFile} {
+		if marker(name) {
+			_ = root.Remove(name)
+		}
+	}
 }

@@ -7,8 +7,7 @@ import (
 	"testing"
 )
 
-// 安全护栏:Delete 只许动 ~/.axoncode/skills/<name>/,name 必须通过 safeName 白名单,
-// 路径 Clean 后还要再次校验落在 root 下 —— 杜绝 `../../foo` 钻出去 rm。
+// 特殊目录名必须在检查 SKILL.md 前被拒绝。
 func TestDelete_SecurityGuards(t *testing.T) {
 	testHome := t.TempDir()
 	t.Setenv("HOME", testHome)
@@ -20,23 +19,13 @@ func TestDelete_SecurityGuards(t *testing.T) {
 		t.Errorf("不存在的 skill 应报'不在 ~/.axoncode/skills/ 下',got: %v", err)
 	}
 
-	// 非法名(含 / 或 空格):必须被 safeName 白名单一刀拒,根本不到 rm 阶段
-	for _, bad := range []string{"../etc", "foo/bar", "/abs/path", "name with space"} {
+	// 非法名(含 / 或 空格):必须被 名称校验一刀拒,根本不到 rm 阶段
+	for _, bad := range []string{".", "..", "../etc", "foo/bar", "/abs/path", "name with space"} {
 		err := Delete(bad)
 		if err == nil || !strings.Contains(err.Error(), "非法") {
 			t.Errorf("非法名 %q 必须被拒,实际: %v", bad, err)
 		}
 	}
-	// `..` 单独的边角:regex 允许(全是 . 字符),但 filepath.Clean 后越出 root,
-	// 第二道防御"非法路径(疑似越界)"接住。
-	if err := Delete(".."); err == nil || !strings.Contains(err.Error(), "越界") {
-		t.Errorf(".. 应被越界检查拒,实际: %v", err)
-	}
-	// `.` 单独的边角:regex 允许,Clean 后是 root 本身,SKILL.md 检查不通过 → 报"不在"。
-	if err := Delete("."); err == nil || !strings.Contains(err.Error(), "不在") {
-		t.Errorf(". 应被 SKILL.md 检查拒,实际: %v", err)
-	}
-
 	// 合法但不存在
 	if err := Delete("legit-name"); err == nil || !strings.Contains(err.Error(), "不在") {
 		t.Errorf("合法名但目录不存在 → 应报'不在',got: %v", err)

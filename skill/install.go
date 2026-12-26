@@ -4,14 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -52,45 +53,55 @@ func InstalledList() ([]Metadata, error) {
 	return out, nil
 }
 
-// safeName 校验 skill 目录名:仅字母数字 + `_-.`,长度 1~64。
-// 用于 Delete 时拒绝任何包含 / 或 .. 的输入(防越界 rm)。
-var safeName = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
-
-// Delete 删除 ~/.axoncode/skills/<name>/ 整个目录。**永不动其他目录**。
-// name 必须通过 safeName 校验;skill 不在 ~/.axoncode/skills 下时报"不属于 axoncode 管理"。
+// Delete 只删除安装根下有普通 SKILL.md 的真实子目录。内置技能不可删除。
 func Delete(name string) error {
-	name = strings.TrimSpace(name)
-	if !safeName.MatchString(name) {
-		return fmt.Errorf("非法 skill 名 %q(仅允许字母数字 . _ -)", name)
+	if err := validateSkillName(name); err != nil {
+		return err
 	}
-	root, err := InstalledDir()
+	if IsBuiltin(name) {
+		return fmt.Errorf("内置技能不可删除: %s", name)
+	}
+	path, err := InstalledDir()
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(root, name)
-	// 防御性二次校验:Clean 后必须仍在 root 下,否则可能被 .. 钻空
-	clean := filepath.Clean(target)
-	if !strings.HasPrefix(clean+string(filepath.Separator), root+string(filepath.Separator)) {
-		return fmt.Errorf("非法路径(疑似越界):%s", clean)
+	root, err := openSkillRoot(path)
+	if err == nil {
+		defer root.Close()
+		err = removeSkill(root, name)
 	}
-	if _, err := os.Stat(filepath.Join(target, "SKILL.md")); err != nil {
-		return fmt.Errorf("skill %q 不在 ~/.axoncode/skills/ 下,axoncode 不管理它,无法删除", name)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("skill %q 不在 %s 下: %w", name, path, err)
 	}
-	return os.RemoveAll(target)
+	return err
+}
+
+// 迁移旧版内置副本时也必须验证对象，不能只凭清单删除。
+func removeSkill(root *os.Root, name string) error {
+	dir, err := openSkillDir(root, name)
+	if err != nil {
+		return err
+	}
+	_, err = readDescriptor(dir)
+	dir.Close()
+	if err != nil {
+		return fmt.Errorf("skill %q: %w", name, err)
+	}
+	return root.RemoveAll(name)
 }
 
 // InstallFromSource 按源 ID 装一个 skill。当前只支持内置 Clawhub。
 // remoteRef = Clawhub slug,落到 ~/.axoncode/skills/<remoteRef>/。
 //
 // 安全防御:
-//   - remoteRef 走 safeName 白名单,杜绝 / 和 ..
+//   - remoteRef 使用统一的技能名称规则
 //   - Clawhub:ZIP 解压时拒 ..,总文件数 ≤ 256,总解压字节 ≤ 10MB
 //   - 整个过程在 staging 目录里做,成功才 rename 到 target,失败 cleanup
 //
 // 同名已装报错,**不**静默覆盖(用户先 /skill-delete 再装语义清楚)。
 func InstallFromSource(ctx context.Context, sourceID, remoteRef string) (string, error) {
-	if !safeName.MatchString(remoteRef) {
-		return "", fmt.Errorf("非法 skill ref %q(仅允许字母数字 . _ -)", remoteRef)
+	if err := validateSkillName(remoteRef); err != nil {
+		return "", err
 	}
 	var source SkillSource
 	for _, s := range ListSources() {
@@ -105,13 +116,6 @@ func InstallFromSource(ctx context.Context, sourceID, remoteRef string) (string,
 	root, err := InstalledDir()
 	if err != nil {
 		return "", err
-	}
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return "", fmt.Errorf("创建 %s 失败: %w", root, err)
-	}
-	target := filepath.Join(root, remoteRef)
-	if _, err := os.Stat(target); err == nil {
-		return "", fmt.Errorf("skill 目录已存在:%s(请先 /skill-delete %s)", target, remoteRef)
 	}
 	if source.Type != "clawhub" {
 		return "", fmt.Errorf("未知源类型: %s", source.Type)
@@ -128,45 +132,46 @@ const (
 // installFromClawhub 下 ZIP → 防 zip slip/bomb 解压到 staging → atomic rename 到 target。
 // SKILL.md 可能在 zip 根或一层子目录,自动剥层落到 ~/.axoncode/skills/<remoteRef>/;两者都没就 fail。
 func installFromClawhub(ctx context.Context, src SkillSource, remoteRef, root string) (string, error) {
+	return installSkill(root, remoteRef, func(stage *os.Root) error {
+		return downloadClawhub(ctx, src, remoteRef, stage)
+	})
+}
+
+func downloadClawhub(ctx context.Context, src SkillSource, remoteRef string, stage *os.Root) error {
 	base := src.URL
 	if base == "" {
 		base = clawhubBase
 	}
-	target := filepath.Join(root, remoteRef)
-	staging := filepath.Join(root, fmt.Sprintf(".%s.staging-%d-%d",
-		remoteRef, os.Getpid(), time.Now().UnixNano()))
-	cleanup := func() { _ = os.RemoveAll(staging) }
-
 	ctx2, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	dl := fmt.Sprintf("%s/api/v1/download?slug=%s",
 		strings.TrimRight(base, "/"), url.QueryEscape(remoteRef))
 	req, err := http.NewRequestWithContext(ctx2, "GET", dl, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("User-Agent", userAgent())
 	req.Header.Set("Accept", "application/zip")
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("Clawhub 下载失败: %w", err)
+		return fmt.Errorf("Clawhub 下载失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", fmt.Errorf("Clawhub 下载 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+		return fmt.Errorf("Clawhub 下载 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
 	}
 	// 全文读进内存(zip.NewReader 需要随机访问)。LimitReader 多读 1 字节用来检测超限。
 	zipBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxInstallBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("读取下载: %w", err)
+		return fmt.Errorf("读取下载: %w", err)
 	}
 	if len(zipBytes) > maxInstallBytes {
-		return "", fmt.Errorf("压缩包超过 %dMB 上限(疑似异常)", maxInstallBytes/1024/1024)
+		return fmt.Errorf("压缩包超过 %dMB 上限(疑似异常)", maxInstallBytes/1024/1024)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
-		return "", fmt.Errorf("ZIP 解析: %w", err)
+		return fmt.Errorf("ZIP 解析: %w", err)
 	}
 
 	// 找 SKILL.md:zip 根 / 一层子目录;都没就 fail
@@ -194,78 +199,63 @@ func installFromClawhub(ctx context.Context, src SkillSource, remoteRef, root st
 			}
 		}
 		if nested == "" {
-			return "", fmt.Errorf("Clawhub 包里没有 SKILL.md(包含: %s)", strings.Join(names, ", "))
+			return fmt.Errorf("Clawhub 包里没有 SKILL.md(包含: %s)", strings.Join(names, ", "))
 		}
 		strip = nested[:strings.Index(nested, "/")+1]
 	}
 
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return "", err
-	}
-
 	var totalBytes int64
 	var fileCount int
-	if err := func() error {
-		for _, f := range zr.File {
-			name := f.Name
-			if strip != "" {
-				if !strings.HasPrefix(name, strip) {
-					continue
-				}
-				name = name[len(strip):]
-			}
-			if name == "" || strings.HasSuffix(name, "/") {
+	for _, f := range zr.File {
+		name := f.Name
+		if strip != "" {
+			if !strings.HasPrefix(name, strip) {
 				continue
 			}
-			// 安全:拒 .. 和绝对路径
-			if strings.Contains(name, "..") || strings.HasPrefix(name, "/") {
-				return fmt.Errorf("ZIP 含可疑路径: %s", f.Name)
-			}
-			fileCount++
-			if fileCount > maxInstallFiles {
-				return fmt.Errorf("ZIP 文件数超 %d", maxInstallFiles)
-			}
-			dst := filepath.Join(staging, name)
-			// Clean 后必须仍在 staging 下,防符号链接 / 各种构造越界
-			clean := filepath.Clean(dst)
-			if !strings.HasPrefix(clean+string(filepath.Separator), staging+string(filepath.Separator)) {
-				return fmt.Errorf("ZIP 路径越界: %s", f.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return err
-			}
-			rc, err := f.Open()
-			if err != nil {
-				return err
-			}
-			w, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-			if err != nil {
-				rc.Close()
-				return err
-			}
-			remaining := int64(maxInstallBytes) - totalBytes + 1
-			n, copyErr := io.Copy(w, io.LimitReader(rc, remaining))
-			w.Close()
-			rc.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			totalBytes += n
-			if totalBytes > maxInstallBytes {
-				return fmt.Errorf("解压总大小超 %dMB 上限", maxInstallBytes/1024/1024)
-			}
+			name = name[len(strip):]
 		}
-		return nil
-	}(); err != nil {
-		cleanup()
-		return "", err
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
+		}
+		// 安全:拒 .. 和绝对路径
+		if strings.Contains(name, "..") || strings.HasPrefix(name, "/") {
+			return fmt.Errorf("ZIP 含可疑路径: %s", f.Name)
+		}
+		fileCount++
+		if fileCount > maxInstallFiles {
+			return fmt.Errorf("ZIP 文件数超 %d", maxInstallFiles)
+		}
+		if !fs.ValidPath(name) || strings.Contains(name, "\\") || !f.Mode().IsRegular() {
+			return fmt.Errorf("ZIP 含可疑路径或非普通文件: %s", f.Name)
+		}
+		dst, err := filepath.Localize(name)
+		if err != nil {
+			return fmt.Errorf("ZIP 路径无效: %w", err)
+		}
+		if err := stage.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		w, err := stage.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		remaining := int64(maxInstallBytes) - totalBytes + 1
+		n, copyErr := io.Copy(w, io.LimitReader(rc, remaining))
+		copyErr = errors.Join(copyErr, w.Close(), rc.Close())
+		if copyErr != nil {
+			return copyErr
+		}
+		totalBytes += n
+		if totalBytes > maxInstallBytes {
+			return fmt.Errorf("解压总大小超 %dMB 上限", maxInstallBytes/1024/1024)
+		}
 	}
-
-	if err := os.Rename(staging, target); err != nil {
-		cleanup()
-		return "", fmt.Errorf("rename staging → target: %w", err)
-	}
-	return remoteRef, nil
+	return nil
 }
 
 // Install 把 src 安装到 ~/.axoncode/skills/<dir>/,返回最终的 <dir>(skill 名)。
@@ -285,10 +275,6 @@ func Install(src string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return "", fmt.Errorf("创建 %s 失败: %w", root, err)
-	}
-
 	switch {
 	case strings.HasPrefix(src, "https://github.com/"), strings.HasPrefix(src, "http://github.com/"):
 		return installFromGitHub(src, root)
@@ -341,75 +327,58 @@ func parseGitHubInstallURL(raw string) (cloneURL, branch, subpath, baseName stri
 	return cloneURL, branch, subpath, baseName, nil
 }
 
-// installFromGitHub 从 GitHub 装 skill。两种形式见 parseGitHubInstallURL。
-//   - 无 subpath:直接 clone --depth 1 [--branch X] 到 root/<repo>/,根必须有 SKILL.md
-//   - 有 subpath:clone 到 /tmp 临时目录 → 校验 subpath 下有 SKILL.md → 拷贝到 root/<basename>/
+// installFromGitHub 始终在独立临时目录克隆，只将选中的技能复制到安装暂存区。
 func installFromGitHub(rawURL, root string) (string, error) {
-	cloneURL, branch, subpath, baseName, err := parseGitHubInstallURL(rawURL)
+	cloneURL, branch, subpath, name, err := parseGitHubInstallURL(rawURL)
 	if err != nil {
 		return "", err
 	}
-	if !safeName.MatchString(baseName) {
-		return "", fmt.Errorf("从 URL 推出的目录名 %q 不合法", baseName)
+	if subpath != "" && (subpath == "." || !fs.ValidPath(subpath) || strings.Contains(subpath, "\\") || !filepath.IsLocal(subpath)) {
+		return "", fmt.Errorf("非法 GitHub 子路径: %q", subpath)
 	}
-	target := filepath.Join(root, baseName)
-	if _, err := os.Stat(target); err == nil {
-		return "", fmt.Errorf("skill 目录已存在:%s(请先 /skill-delete %s)", target, baseName)
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		return "", fmt.Errorf("未找到 git 可执行文件,请先安装(macOS:`brew install git`;Ubuntu:`sudo apt install git`)")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	if subpath == "" {
-		// 单 skill 仓库:直接 clone 到 target
+	return installSkill(root, name, func(stage *os.Root) error {
+		tmp, err := os.MkdirTemp("", "axoncode-clone-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		cloneDir := filepath.Join(tmp, "repo")
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
 		args := []string{"clone", "--depth", "1"}
 		if branch != "" {
 			args = append(args, "--branch", branch)
 		}
-		args = append(args, cloneURL, target)
-		out, cerr := exec.CommandContext(ctx, "git", args...).CombinedOutput()
-		if cerr != nil {
-			os.RemoveAll(target) // 半残目录会让下次 install 误判"已存在"
-			return "", fmt.Errorf("git clone 失败:%w\n%s", cerr, strings.TrimSpace(string(out)))
+		args = append(args, cloneURL, cloneDir)
+		out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git clone 失败: %w\n%s", err, strings.TrimSpace(string(out)))
 		}
-		if _, err := os.Stat(filepath.Join(target, "SKILL.md")); err != nil {
-			os.RemoveAll(target)
-			return "", fmt.Errorf("仓库根目录没有 SKILL.md。如果是多 skill 仓库(例 anthropics/skills),请改 URL 指定子目录:.../tree/<branch>/<skill-dir>")
+		repo, err := openSkillRoot(cloneDir)
+		if err != nil {
+			return err
 		}
-		return baseName, nil
-	}
-
-	// 多 skill 仓库:staging clone → 校验 subpath → 拷到 target
-	staging, err := os.MkdirTemp("", "axoncode-clone-*")
-	if err != nil {
-		return "", fmt.Errorf("创建临时目录: %w", err)
-	}
-	defer os.RemoveAll(staging)
-	cloneDir := filepath.Join(staging, "repo")
-	args := []string{"clone", "--depth", "1"}
-	if branch != "" {
-		args = append(args, "--branch", branch)
-	}
-	args = append(args, cloneURL, cloneDir)
-	out, cerr := exec.CommandContext(ctx, "git", args...).CombinedOutput()
-	if cerr != nil {
-		return "", fmt.Errorf("git clone 失败:%w\n%s", cerr, strings.TrimSpace(string(out)))
-	}
-	// 子路径越界防御:Clean 后必须在 cloneDir 下
-	skillDir := filepath.Clean(filepath.Join(cloneDir, filepath.FromSlash(subpath)))
-	if !strings.HasPrefix(skillDir+string(filepath.Separator), cloneDir+string(filepath.Separator)) {
-		return "", fmt.Errorf("子路径越界:%s", subpath)
-	}
-	if _, err := os.Stat(filepath.Join(skillDir, "SKILL.md")); err != nil {
-		return "", fmt.Errorf("仓库子路径 %q 下没有 SKILL.md", subpath)
-	}
-	if err := copyTree(skillDir, target); err != nil {
-		os.RemoveAll(target)
-		return "", err
-	}
-	return baseName, nil
+		selected := repo
+		defer func() { selected.Close() }()
+		if subpath != "" {
+			for part := range strings.SplitSeq(subpath, "/") {
+				next, err := openRealDir(part, selected.Lstat, selected.OpenRoot)
+				if err != nil {
+					return fmt.Errorf("打开仓库子目录 %q: %w", subpath, err)
+				}
+				selected.Close()
+				selected = next
+			}
+		}
+		err = copyTree(selected, stage)
+		if subpath == "" && errors.Is(err, errMissingDescriptor) {
+			return fmt.Errorf("仓库 %s 根目录%w。多技能仓库请使用 /tree/<branch>/<skill-dir> 指定子目录", cloneURL, err)
+		}
+		if err != nil {
+			return fmt.Errorf("GitHub 技能来源 %s: %w", rawURL, err)
+		}
+		return nil
+	})
 }
 
 // installFromLocal 把 src 目录递归拷贝到 root/<basename>/。
@@ -427,60 +396,66 @@ func installFromLocal(rawSrc, root string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析路径失败: %w", err)
 	}
-	st, err := os.Stat(abs)
-	if err != nil {
-		return "", fmt.Errorf("路径不存在或不可访问:%s", abs)
-	}
-	if !st.IsDir() {
-		return "", fmt.Errorf("只支持目录拷贝(目录里要含 SKILL.md):%s", abs)
-	}
-	if _, err := os.Stat(filepath.Join(abs, "SKILL.md")); err != nil {
-		return "", fmt.Errorf("源目录里没有 SKILL.md:%s", abs)
-	}
 	name := filepath.Base(abs)
-	if !safeName.MatchString(name) {
-		return "", fmt.Errorf("目录名 %q 不合法(仅允许字母数字 . _ -)", name)
-	}
-	target := filepath.Join(root, name)
-	if _, err := os.Stat(target); err == nil {
-		return "", fmt.Errorf("skill 目录已存在:%s(请先 /skill-delete %s)", target, name)
-	}
-	if err := copyTree(abs, target); err != nil {
-		os.RemoveAll(target)
+	if err := validateSkillName(name); err != nil {
 		return "", err
 	}
-	return name, nil
-}
-
-// copyTree 递归拷贝 src 到 dst。文件保留 0644,目录 0755,符号链接按目标内容跟随。
-func copyTree(src, dst string) error {
-	return filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	source, err := openSkillRoot(abs)
+	if err != nil {
+		return "", fmt.Errorf("源目录不存在或不可访问: %w", err)
+	}
+	defer source.Close()
+	return installSkill(root, name, func(stage *os.Root) error {
+		if err := copyTree(source, stage); err != nil {
+			return fmt.Errorf("源目录 %q: %w", abs, err)
 		}
-		rel, _ := filepath.Rel(src, p)
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		return copyFile(p, target)
+		return nil
 	})
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+// copyTree 只复制普通文件和目录，避免通过源链接读取其他目录。
+func copyTree(src, dst *os.Root) error {
+	if err := checkDescriptor(src); err != nil {
+		return err
+	}
+	destInfo, err := dst.Stat(".")
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
+	return fs.WalkDir(src.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Localize(path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if os.SameFile(info, destInfo) {
+				return fmt.Errorf("源目录不能包含安装目标")
+			}
+			return dst.MkdirAll(rel, 0755)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("技能文件 %q 是符号链接", path)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("技能文件 %q 不是普通文件", path)
+		}
+		in, err := src.Open(rel)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := dst.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, in)
+		return errors.Join(err, out.Close())
+	})
 }

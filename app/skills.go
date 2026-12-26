@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +25,7 @@ func (s *Skills) Available() ([]SkillInfo, []string) {
 }
 
 func (s *Skills) Installed() ([]SkillInfo, error) { return skill.InstalledList() }
-func (s *Skills) Builtin(name string) bool        { return skill.BuiltinNames()[name] }
+func (s *Skills) Builtin(name string) bool        { return skill.IsBuiltin(name) }
 func (s *Skills) Search(ctx context.Context, q string) ([]RemoteSkill, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -51,7 +50,7 @@ func (s *Skills) InstallSource(ctx context.Context, source, ref string) (string,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	name, err := skill.InstallFromSource(ctx, source, strings.TrimSpace(ref))
+	name, err := skill.InstallFromSource(ctx, source, ref)
 	if err == nil {
 		s.refresh()
 	}
@@ -61,9 +60,6 @@ func (s *Skills) InstallSource(ctx context.Context, source, ref string) (string,
 func (s *Skills) Delete(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Builtin(name) {
-		return errors.New("内置技能不可删除")
-	}
 	if err := skill.Delete(name); err != nil {
 		return err
 	}

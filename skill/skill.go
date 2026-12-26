@@ -20,8 +20,10 @@ package skill
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,7 +43,7 @@ type Skill struct {
 	Body  string `yaml:"-"` // frontmatter 之后的 markdown 正文
 }
 
-// Metadata List() 返回的轻量信息(不读 Body,扫目录性能更好)。
+// Metadata 是 List 返回的技能信息。磁盘技能以目录名为唯一标识。
 type Metadata struct {
 	Name        string
 	Description string
@@ -106,7 +108,12 @@ func scanDir(dir, scope string, seen map[string]Metadata) {
 	if dir == "" {
 		return
 	}
-	entries, err := os.ReadDir(dir)
+	root, err := openSkillRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return
 	}
@@ -114,93 +121,88 @@ func scanDir(dir, scope string, seen map[string]Metadata) {
 		if !e.IsDir() {
 			continue
 		}
-		p := filepath.Join(dir, e.Name(), "SKILL.md")
-		meta, err := readMeta(p)
+		s, err := readDiskSkill(root, e.Name(), scope)
 		if err != nil {
-			continue // SKILL.md 不存在 / yaml 坏 → 静默跳过
+			continue
 		}
-		if meta.Name == "" {
-			meta.Name = e.Name()
-		}
-		meta.Scope = scope
-		meta.Path = p
-		seen[meta.Name] = meta
+		seen[s.Name] = Metadata{Name: s.Name, Description: s.Description, Scope: scope, Path: s.Path}
 	}
 }
 
-// Load 按名加载完整 skill。workspace 优先,找不到再查 global,都没有则 error。
-// 同层内按 slice 顺序找,先命中即返回(不再继续覆盖)。
+// Load 按 List 的覆盖顺序查找，优先工作区，其次全局，最后回退到内置技能。
 func (l *Loader) Load(name string) (*Skill, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("skill name 不能为空")
+	if err := validateSkillName(name); err != nil {
+		return nil, err
 	}
-	var triedPaths []string
-	for _, dir := range l.WorkspaceDirs {
-		p := filepath.Join(dir, name, "SKILL.md")
-		triedPaths = append(triedPaths, p)
-		if _, err := os.Stat(p); err == nil {
-			return readFull(p, "workspace")
+	var invalid error
+	for _, group := range []struct {
+		dirs  []string
+		scope string
+	}{{l.WorkspaceDirs, "workspace"}, {l.GlobalDirs, "global"}} {
+		for i := len(group.dirs) - 1; i >= 0; i-- {
+			dir := group.dirs[i]
+			if dir == "" {
+				continue
+			}
+			root, err := openSkillRoot(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err == nil {
+				s, readErr := readDiskSkill(root, name, group.scope)
+				root.Close()
+				if readErr == nil {
+					return s, nil
+				}
+				err = readErr
+			}
+			if invalid == nil && !errors.Is(err, os.ErrNotExist) {
+				invalid = err
+			}
 		}
 	}
-	for _, dir := range l.GlobalDirs {
-		p := filepath.Join(dir, name, "SKILL.md")
-		triedPaths = append(triedPaths, p)
-		if _, err := os.Stat(p); err == nil {
-			return readFull(p, "global")
-		}
-	}
-	// 磁盘没有 → 回退内置(从 embed 加载,优先级最低)
-	for i := range l.builtins {
-		if l.builtins[i].Name == name {
-			s := l.builtins[i]
+	for _, s := range l.builtins {
+		if s.Name == name {
 			return &s, nil
 		}
 	}
-	return nil, fmt.Errorf("skill %q 未找到 (tried: %s, builtins)", name, strings.Join(triedPaths, ", "))
+	if invalid != nil {
+		return nil, invalid
+	}
+	return nil, fmt.Errorf("skill %q 未找到", name)
 }
 
-// readMeta 只读 frontmatter,不读 body —— List 场景下省 I/O。
-func readMeta(path string) (Metadata, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return Metadata{}, err
-	}
-	defer f.Close()
-	fm, _, err := splitFrontmatter(f)
-	if err != nil {
-		return Metadata{}, err
-	}
-	var m Metadata
-	if fm != "" {
-		if err := yaml.Unmarshal([]byte(fm), &m); err != nil {
-			return Metadata{}, fmt.Errorf("解析 frontmatter: %w", err)
-		}
-	}
-	return m, nil
-}
-
-// readFull 读完整 SKILL.md(frontmatter + body)。
-func readFull(path, scope string) (*Skill, error) {
-	data, err := os.ReadFile(path)
+// 磁盘对象由目录项决定，frontmatter 的 name 不能指向另一个技能。
+func readDiskSkill(root *os.Root, name, scope string) (*Skill, error) {
+	dir, err := openSkillDir(root, name)
 	if err != nil {
 		return nil, err
 	}
-	s, err := parseSkillContent(data)
+	defer dir.Close()
+	s, err := readDescriptor(dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("skill %q: %w", name, err)
 	}
-	if s.Name == "" {
-		s.Name = filepath.Base(filepath.Dir(path))
-	}
+	s.Name = name
 	s.Scope = scope
-	s.Path = path
+	s.Path = filepath.Join(root.Name(), name, "SKILL.md")
 	return s, nil
+}
+
+func readDescriptor(dir *os.Root) (*Skill, error) {
+	if err := checkDescriptor(dir); err != nil {
+		return nil, err
+	}
+	data, err := dir.ReadFile("SKILL.md")
+	if err != nil {
+		return nil, err
+	}
+	return parseSkillContent(data)
 }
 
 // parseSkillContent 解析一段 SKILL.md 内容(frontmatter + body)成 Skill。
 // 不设 Name 兜底 / Scope / Path —— 由调用方按来源(磁盘 / embed)补齐。
-// 供磁盘读取(readFull)和内置加载(BuiltinSkills)共用,统一解析口径。
+// 供磁盘读取(readDiskSkill)和内置加载(BuiltinSkills)共用,统一解析口径。
 func parseSkillContent(data []byte) (*Skill, error) {
 	fm, body, err := splitFrontmatter(bytes.NewReader(data))
 	if err != nil {

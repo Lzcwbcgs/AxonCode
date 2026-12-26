@@ -633,6 +633,7 @@ func (s *Server) handleSkillInstallSource(w http.ResponseWriter, r *http.Request
 // 内置 skill 不允许删除(后端兜底,即使前端被绕过)。
 func (s *Server) handleSkillDelete(w http.ResponseWriter, r *http.Request) {
 	s.postField(w, r, "name", func(name string) {
+		name = strings.TrimSpace(name)
 		if name != "" {
 			if err := s.skills.Delete(name); err != nil {
 				s.hub.Broadcast(Event{Kind: "notice", Text: err.Error()})

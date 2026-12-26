@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -85,4 +87,26 @@ func TestDashboardWithoutTerminal(t *testing.T) {
 	}
 	server.OnInterrupt()
 	await(func(s Snapshot) bool { return !s.Streaming })
+}
+
+func TestSkillDeleteTrimsWebInput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".axoncode", "skills", "demo")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("demo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(NewHub("mock", "", home, "zh"))
+	srv.skills = &app.Skills{}
+	req := httptest.NewRequest(http.MethodPost, "/api/skill-delete?t="+srv.token, strings.NewReader("{\"name\":\" demo \"}"))
+	req.Header.Set("Content-Type", "application/json")
+	res := httptest.NewRecorder()
+	srv.handleSkillDelete(res, req)
+	if _, err := os.Stat(dir); res.Code != http.StatusNoContent || !os.IsNotExist(err) {
+		t.Fatalf("delete: HTTP %d, stat: %v", res.Code, err)
+	}
 }
