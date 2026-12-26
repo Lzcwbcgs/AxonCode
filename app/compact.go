@@ -164,6 +164,10 @@ func (s *Service) applyShadow() {
 	cp, cut := mgr.LoadShadow()
 	if cp != "" && cp != s.state.Summary && cut > 0 && cut <= len(s.state.History) {
 		if err := s.checkpoint(cp, cut); err != nil {
+			if errors.Is(err, agent.ErrInvalidSummary) {
+				// 只丢弃确定无效的影子，存储失败时仍保留它供后续重试。
+				mgr.ClearShadow()
+			}
 			s.notice(err.Error())
 		}
 	}

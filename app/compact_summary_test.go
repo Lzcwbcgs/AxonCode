@@ -41,6 +41,7 @@ func TestCompressionCheckpointReload(t *testing.T) {
 			{"empty", `{"content":""}`, false, false},
 			{"whitespace", `{"content":" \n\t"}`, false, false},
 			{"tool", `{"tool_calls":[{"id":"x"}]}`, false, false},
+			{"formatted mode", `{"content":"- **最后模式** : auto"}`, false, false},
 			{"automatic", `{"content":null}`, false, true},
 			{"valid", `{"content":"updated checkpoint"}`, true, false},
 		} {
@@ -163,13 +164,32 @@ func TestInvalidShadowCannotReplaceCheckpoint(t *testing.T) {
 	if cp, cut := mgr.LoadShadow(); cp != "existing" || cut != 2 {
 		t.Fatal("invalid response replaced shadow")
 	}
-	mgr.SaveShadow("\n最后模式: auto", 2)
+	mgr.SaveShadow("- **最后模式**: auto", 2)
 	mgr.SavePrefixSnapshot("sig", "pro", "old system", "[]")
 	old := time.Now().Add(-2 * time.Hour)
 	if err := os.Chtimes(filepath.Join(mgr.RootDir(), "last_prompt"), old, old); err != nil {
 		t.Fatal(err)
 	}
+	sub := s.Subscribe()
 	s.applyShadow()
+	if cp, cut := mgr.LoadShadow(); cp != "" || cut != 0 {
+		t.Fatalf("invalid shadow still present: %q cut=%d", cp, cut)
+	}
+	s.applyShadow()
+	sub.Close()
+	var notices int
+	for {
+		u, ok := sub.Next()
+		if !ok {
+			break
+		}
+		if u.Kind == "notice" && strings.Contains(u.Text, agent.ErrInvalidSummary.Error()) {
+			notices++
+		}
+	}
+	if notices != 1 {
+		t.Fatalf("expected one notice, got %d", notices)
+	}
 	if s.state.Summary != "original" || !reflect.DeepEqual(s.state.History, compressionHistory()) {
 		t.Fatal("applied mode-only legacy shadow")
 	}

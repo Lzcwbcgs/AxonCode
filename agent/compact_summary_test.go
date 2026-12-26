@@ -23,6 +23,17 @@ func TestCompressionRequiresSummaryBody(t *testing.T) {
 		{"whitespace", `{"message":{"content":" \n\t　"}}`, ""},
 		{"reasoning", `{"message":{"content":null,"reasoning_content":"thinking"}}`, ""},
 		{"only mode", `{"message":{"content":"\n最后模式: auto"}}`, ""},
+		{"list mode", `{"message":{"content":"- 最后模式: auto"}}`, ""},
+		{"bold mode", `{"message":{"content":"**最后模式**: auto"}}`, ""},
+		{"spaced mode", `{"message":{"content":"最后模式 : auto"}}`, ""},
+		{"combined mode", `{"message":{"content":"> 1. **最后模式 ：** auto"}}`, ""},
+		{"fenced mode", "{\"message\":{\"content\":\"```markdown\\n最后模式: auto\\n```\"}}", ""},
+		{"symbols", `{"message":{"content":"---\n***"}}`, ""},
+		{"headings", `{"message":{"content":"## 任务目标\n## 当前进度\n最后模式: plan"}}`, ""},
+		{"formatted mode with body", `{"message":{"content":"## 任务目标\n- 保留约束\n- **最后模式** : auto"}}`, "## 任务目标\n- 保留约束\n- **最后模式** : auto"},
+		{"one character", `{"message":{"content":"修"}}`, "修\n最后模式: plan"},
+		{"max_tokens", `{"message":{"content":"partial"},"finish_reason":"max_tokens"}`, ""},
+		{"unknown termination", `{"message":{"content":"partial"},"finish_reason":"unknown"}`, ""},
 		{"tool only", `{"message":{"tool_calls":[{}]}}`, ""},
 		{"tool with preamble", `{"message":{"content":"准备读取文件","tool_calls":[{}]}}`, ""},
 		{"truncated", `{"message":{"content":"partial"},"finish_reason":"length"}`, ""},
@@ -105,5 +116,116 @@ func TestInLoopInvalidSummaryKeepsPrefix(t *testing.T) {
 	}
 	if failures != 1 || done != 1 || requests.Load() != 3 {
 		t.Fatalf("failures=%d done=%d requests=%d", failures, done, requests.Load())
+	}
+}
+
+func TestSmallWindowSummaryBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cap, want int
+		finish    string
+	}{
+		{"room for seven sections", 0, 1024, "stop"},
+		{"configured cap", 512, 512, "length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var req chatRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MaxTokens != tc.want {
+					t.Errorf("max_tokens=%d want=%d error=%v", req.MaxTokens, tc.want, err)
+				}
+				fmt.Fprintf(w, `{"choices":[{"message":{"content":"checkpoint"},"finish_reason":%q}]}`, tc.finish)
+			}))
+			defer srv.Close()
+			history := []ChatMessage{
+				{Role: "user", Content: "keep constraint"},
+				{Role: "assistant", Content: "work done"},
+				{Role: "user", Content: "next"},
+				{Role: "assistant", Content: strings.Repeat("recent work ", 1000)},
+			}
+			entry := ModelEntry{BaseURL: srv.URL, ContextWindow: 8192, MaxTokens: tc.cap}
+			for _, sys := range []string{"", "cached prompt"} {
+				summary, cut, turns, err := RunCompressionContext(t.Context(), sys, "", history, entry, 8192)
+				if tc.finish == "stop" {
+					if err != nil || cut != 2 || summary == "" {
+						t.Fatalf("summary=%q cut=%d err=%v", summary, cut, err)
+					}
+				} else if !errors.Is(err, ErrInvalidSummary) || cut != 0 || turns != 0 || summary != "" {
+					t.Fatalf("accepted partial summary=%q cut=%d err=%v", summary, cut, err)
+				}
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("unexpected retry: %d requests", requests.Load())
+			}
+		})
+	}
+	// Tool definitions consume the same context window as messages.
+	if got := summaryTokenLimit(8192, ModelEntry{}, nil, strings.Repeat("tool ", 7600)); got != 256 {
+		t.Fatalf("increased output budget despite full prompt: %d", got)
+	}
+}
+
+func TestSummaryToolChoiceFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		status            int
+		diagnostic, reply string
+		wantRequests      int
+	}{
+		{"unsupported", 400, `{"error":{"message":"unsupported parameter","param":"tool_choice"}}`, `{"content":"checkpoint"}`, 2},
+		{"top level message", 400, `{"message":"tool_choice is not supported"}`, `{"content":"checkpoint"}`, 2},
+		{"still rejects tools", 400, "unknown field tool_choice", `{"content":"prelude","tool_calls":[{}]}`, 2},
+		{"unrelated", 400, "context length exceeded", "", 1},
+		{"echoed request", 400, `{"error":{"message":"too long"},"request":{"tool_choice":"none"}}`, "", 1},
+		{"other status", 500, "tool_choice unavailable", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Tools      []json.RawMessage
+					ToolChoice string `json:"tool_choice"`
+					Messages   []struct{ Content string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				if len(req.Messages) == 0 || req.Messages[0].Content != "cached prompt" {
+					t.Error("lost original prompt")
+				}
+				if requests.Add(1) == 1 {
+					if len(req.Tools) != 1 || req.ToolChoice != "none" {
+						t.Error("missing initial tool restrictions")
+					}
+					http.Error(w, tc.diagnostic, tc.status)
+					return
+				}
+				if req.ToolChoice != "" || len(req.Tools) != 0 {
+					t.Error("fallback must omit both tools and tool_choice")
+				}
+				fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, tc.reply)
+			}))
+			defer srv.Close()
+			specs := `[{"type":"function","function":{"name":"Read"}}]`
+			got, cut, _, err := RunCompressionContext(t.Context(), "cached prompt", specs, replayHistory(), ModelEntry{BaseURL: srv.URL}, 20000)
+			if requests.Load() != int32(tc.wantRequests) {
+				t.Fatalf("got %d requests, want %d", requests.Load(), tc.wantRequests)
+			}
+			if tc.wantRequests == 1 {
+				if err == nil || cut != 0 {
+					t.Fatal("unexpected success")
+				}
+			} else if !strings.Contains(tc.reply, "tool_calls") {
+				if err != nil || cut == 0 || !strings.Contains(got, "checkpoint") {
+					t.Fatalf("summary=%q cut=%d err=%v", got, cut, err)
+				}
+			} else if !errors.Is(err, ErrInvalidSummary) || cut != 0 || got != "" {
+				t.Fatalf("accepted tool response: %v", err)
+			}
+		})
 	}
 }

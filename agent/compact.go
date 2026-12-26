@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"axoncode/tools"
 
@@ -26,15 +28,23 @@ var ErrCompactTooFewTurns = errors.New("对话轮数不足,无需压缩")
 // ErrInvalidSummary 表示模型未返回可替换历史的摘要。不能对原历史做回收或裁切。
 var ErrInvalidSummary = errors.New("压缩摘要无效")
 
+// 只在判定正文时剥离引用和列表标记，保留原摘要的排版。
+var summaryPrefix = regexp.MustCompile(`^(?:>[\s\p{Z}]*|(?:[-+*]|[0-9]+[.)])[\s\p{Z}]+)+`)
+var summaryMode = regexp.MustCompile(`^[\p{P}\p{S}\p{Z}\s\p{Cf}]*最后模式[\p{Z}\s*_~\x60]*[:：]`)
+var summaryHeading = regexp.MustCompile(`^#{1,6}[\s\p{Z}]`)
+
 // ValidateSummary 检查摘要是否有正文，同时识别模式行。旧版影子摘要可能只有模式行。
 func ValidateSummary(summary string) (hasMode bool, err error) {
 	hasBody := false
 	for line := range strings.Lines(summary) {
 		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
 		switch {
-		case strings.HasPrefix(line, "最后模式:"), strings.HasPrefix(line, "最后模式："):
+		case summaryMode.MatchString(line):
 			hasMode = true
-		case line != "":
+		case summaryHeading.MatchString(line), strings.HasPrefix(line, "```"), strings.HasPrefix(line, "~~~"):
+			// 标题、围栏（包括语言标记）本身不能替代历史。
+		case strings.IndexFunc(line, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0:
 			hasBody = true
 		}
 	}
@@ -176,6 +186,23 @@ const (
 // 512K 窗口下 ctxWin*3% = 15728 tok,既拖慢生成(压缩超时的主因之一),
 // 又让压缩后的上下文一上来就被摘要占掉一大块。4000 tok 足够装下这套模板的全部字段。
 const maxSummaryTokens = 4000
+
+// 小窗口按 3% 可能只给七节摘要留下 256 tokens。仅在前缀和工具表之外
+// 还有空间时增加预算，避免截断后重复发送整个前缀。
+func summaryTokenLimit(ctxWin int, entry ModelEntry, convo []ChatMessage, specs string) int {
+	if entry.ContextWindow > 0 && (ctxWin <= 0 || entry.ContextWindow < ctxWin) {
+		ctxWin = entry.ContextWindow
+	}
+	limit := min(max(ctxWin*3/100, 256), maxSummaryTokens)
+	if limit < 1024 && ctxWin > 0 {
+		available := ctxWin - ctxWin/20 - EstimateHistoryTokens(convo) - EstTokens(specs)
+		limit = max(limit, min(1024, ctxWin/8, available))
+	}
+	if entry.MaxTokens > 0 {
+		limit = min(limit, entry.MaxTokens)
+	}
+	return limit
+}
 
 // compressionPrompt 是冷路径(无前缀快照)压缩历史时发给 LLM 的 system prompt。
 const compressionPrompt = `你是会话「工作状态 checkpoint」生成器。把对话历史提炼成一份结构化的当前工作状态快照,用于丢弃旧历史后延续上下文。
@@ -412,9 +439,6 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 		}
 	}
 
-	// 下限 256 tok(太小就失去摘要意义),上限 maxSummaryTokens(摘要不随窗口线性膨胀)。
-	summaryMax := min(max(ctxWin*3/100, 256), maxSummaryTokens)
-
 	// 硬超时:卡住的摘要请求不会永久占住压缩锁(否则压缩全堵死)。随窗口放宽,见 compactionTimeout。
 	ctx, cancel := context.WithTimeout(parent, compactionTimeout(ctxWin))
 	defer cancel()
@@ -426,7 +450,8 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 		convo = append(convo, history[:keepStart]...)
 		convo = append(convo, ChatMessage{Role: "user", Content: warmCompressInstruction})
 		toolSpecs := UnmarshalToolSpecs(lastToolSpecsJSON)
-		summary, err = CallWithTools(ctx, entry.APIKey, entry.BaseURL, entry.Model, convo, toolSpecs, summaryMax)
+		limit := summaryTokenLimit(ctxWin, entry, convo, lastToolSpecsJSON)
+		summary, err = CallWithTools(ctx, entry.APIKey, entry.BaseURL, entry.Model, convo, toolSpecs, limit)
 	} else {
 		// 冷路径:无快照,拍平历史走独立 system(必 miss,但正确)。
 		var inputBuf strings.Builder
@@ -437,7 +462,8 @@ func RunCompressionContext(parent context.Context, lastSystemPrompt, lastToolSpe
 			{Role: "system", Content: compressionPrompt},
 			{Role: "user", Content: inputBuf.String()},
 		}
-		summary, err = CallOnce(ctx, entry.APIKey, entry.BaseURL, entry.Model, convo, summaryMax)
+		limit := summaryTokenLimit(ctxWin, entry, convo, "")
+		summary, err = CallOnce(ctx, entry.APIKey, entry.BaseURL, entry.Model, convo, limit)
 	}
 	if errors.Is(err, errInvalidTextResponse) {
 		return "", 0, 0, fmt.Errorf("%w: %w", ErrInvalidSummary, err)

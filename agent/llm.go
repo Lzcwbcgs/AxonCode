@@ -397,7 +397,10 @@ type sseChunk struct {
 	Usage *UsageInfo `json:"usage,omitempty"`
 }
 
-var errInvalidTextResponse = errors.New("无效的文本响应")
+var (
+	errInvalidTextResponse = errors.New("无效的文本响应")
+	errToolChoiceRejected  = errors.New("端点拒绝 tool_choice")
+)
 
 type chatResponse struct {
 	Error   json.RawMessage `json:"error"`
@@ -430,7 +433,29 @@ func CallWithTools(ctx context.Context, apiKey, baseURL, modelID string, convo [
 	if len(toolSpecs) > 0 {
 		request.ToolChoice = "none"
 	}
-	return callText(ctx, apiKey, baseURL, request)
+	text, err := callText(ctx, apiKey, baseURL, request)
+	// 部分兼容端点拒绝 tool_choice。只回退一次，同时去掉工具表，
+	// 保留原消息、超时和响应校验，不给模型开放工具调用。
+	if errors.Is(err, errToolChoiceRejected) {
+		return CallOnce(ctx, apiKey, baseURL, modelID, convo, maxTokens)
+	}
+	return text, err
+}
+
+// 结构化错误只检查参数名和错误消息，避免请求回显中的字段名引起误重试。
+func rejectsToolChoice(body []byte) bool {
+	var result struct {
+		Message string
+		Error   struct{ Param, Message string }
+	}
+	if json.Unmarshal(body, &result) == nil {
+		if result.Error.Param != "" {
+			return result.Error.Param == "tool_choice"
+		}
+		return strings.Contains(strings.ToLower(result.Error.Message), "tool_choice") ||
+			strings.Contains(strings.ToLower(result.Message), "tool_choice")
+	}
+	return bytes.Contains(bytes.ToLower(body), []byte("tool_choice"))
 }
 
 func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) (string, error) {
@@ -454,6 +479,9 @@ func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) 
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest && request.ToolChoice == "none" && rejectsToolChoice(b) {
+			return "", errToolChoiceRejected
+		}
 		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
 	}
 	var result chatResponse
@@ -471,8 +499,8 @@ func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) 
 	if len(msg.ToolCalls) > 0 || (len(msg.FunctionCall) > 0 && string(msg.FunctionCall) != "null") {
 		return "", fmt.Errorf("%w: 返回了工具调用", errInvalidTextResponse)
 	}
-	switch choice.FinishReason {
-	case "tool_calls", "function_call", "length", "content_filter":
+	// 兼容省略结束原因的旧端点；显式的非正常结束不能作为完整摘要。
+	if choice.FinishReason != "" && choice.FinishReason != "stop" {
 		return "", fmt.Errorf("%w: finish_reason=%s", errInvalidTextResponse, choice.FinishReason)
 	}
 	return msg.Content, nil
