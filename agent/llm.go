@@ -682,6 +682,7 @@ func StartStream(
 		// gateNudges = 连续被门禁挡回的次数(死循环保护,见 completionGate)。
 		var lastTodo []PlanItem
 		gateNudges := 0
+		var images imageTurn
 		budgetWarned := false // 输出预算告急提示每轮只发一次(见 OutputBudgetLowMsg)
 
 		// lastFile = 本轮最近操作的文件路径,给 Update 漏 path 时兜底回填(issue #81)。
@@ -772,7 +773,11 @@ func StartStream(
 			// 只渲染发出去的副本,convo 规范形态(只存路径)不变。
 			// 渲染后的副本才是真正发出的输入 —— max_tokens 夹取按它估算(渲染会追加 OCR 文本等,
 			// 比规范 convo 大;按规范估会低估输入、夹不住,仍可能爆窗)。
-			rendered := renderConvoImages(renderWorkingMode(convo, workingMode), currentEntry.Vision)
+			rendered, imageErr := images.renderConvoImages(renderWorkingMode(convo, workingMode), currentEntry.Vision)
+			if imageErr != nil {
+				ch <- StreamErrMsg{imageErr}
+				return
+			}
 			// 输入把输出预算挤没了:再发也只能吐几个 token 就停,表现为"一执行就自己停下来、
 			// 工具怎么调都失败"。这是压缩没能把上下文降下来的下游症状,而夹取本身是静默的 ——
 			// 出声一次,把症状和真因接上,别让用户对着"莫名其妙停住"干瞪眼(issue #232)。
@@ -794,7 +799,11 @@ func StartStream(
 			if err != nil && isImageInputUnsupported(err) {
 				currentEntry.Vision = false
 				ch <- VisionUnsupportedMsg{Model: currentEntry.Model, BaseURL: currentEntry.BaseURL}
-				rendered := renderConvoImages(renderWorkingMode(convo, workingMode), false)
+				rendered, imageErr := images.renderConvoImages(renderWorkingMode(convo, workingMode), false)
+				if imageErr != nil {
+					ch <- StreamErrMsg{imageErr}
+					return
+				}
 				maxTokens = clampMaxTokens(currentEntry.MaxTokens, currentEntry.ContextWindow, rendered)
 				assistantContent, reasoning, toolCalls, finishReason, usage, err = streamOnce(
 					ctx,
@@ -1058,27 +1067,27 @@ func StartStream(
 						}
 					}
 				case "OCR":
-					// 视觉模型本就能看图。它对"已经内联给它的那张图"还调 OCR(mimo 甚至会先 ls 缓存目录
-					// 再 OCR),纯属冗余绕路 —— base64 都喂到嘴边了还去翻文件。软提醒(消息备注/工具描述)
-					// 压不住这个模型,这里在执行层硬拦:不真跑 OCR,把它怼回去直接看图。不改工具表,缓存安全。
-					// 只拦"对已内联图的 OCR";OCR 一个没内联的文件路径(视觉模型确实看不到的)照常放行。
-					if currentEntry.Vision && ocrTargetsInlinedImage(tc.Function.Arguments, convo) {
-						result = tools.ToolResult{
-							Output:  "你是视觉模型,这张图已经以图片形式内联在当前对话里了,请直接查看图片作答 —— 不要调用 OCR,也不要用 ls/find 去文件系统查找图片文件。",
-							Success: false,
-						}
-					} else if prev, done := priorOCRResult(tc.Function.Arguments, convo); done {
+					if prev, done := priorOCRResult(tc.Function.Arguments, convo); done {
 						// 同一图片路径已 OCR 过 → 别重复:路径赖在历史里,模型会反复 OCR、用户喊停也拦不住(issue #146)。
 						// 回上次结果 + 硬性提示别再调,Success=false 让 maxNoProgressRounds 卡死断路器能介入。
 						result = tools.ToolResult{
 							Output:  "这张图之前已经 OCR 过了,结果是:\n" + prev + "\n\n请勿对同一张图重复 OCR。若仍需要图中信息,请直接询问用户图里写了什么,或让用户改用支持视觉的模型。",
 							Success: false,
 						}
-					} else if img, ok := ocrImageFilePath(tc.Function.Arguments); currentEntry.Vision && ok {
+					} else if currentEntry.Vision {
+						img, imageErr := images.reserveOCRImage(tc.Function.Arguments)
+						if imageErr != nil {
+							result = tools.ToolResult{Output: imageErr.Error()}
+							break
+						}
+						if img == "" {
+							result = tools.ToolResult{Output: "图片已内联或位于粘贴缓存，请直接查看对话中的图片作答，不要重复调用 OCR。"}
+							break
+						}
 						// 视觉模型对一张真实存在的外部图片调 OCR:本地 OCR 精度不如模型多模态(issue #194)。
 						// 不跑本地 OCR,改为把该图内联进对话 —— 下方在 tc 循环收尾处追加一条带该图的 user 消息
 						// (ImagePaths,交给 renderConvoImages 下一轮按能力渲染成 base64),让模型直接看图作答。
-						// 追加(非改历史)不破前缀缓存;第二次对同一图 OCR 会被上面的 ocrTargetsInlinedImage 命中,不重复注入。
+						// 追加(非改历史)不破前缀缓存;第二次对同一图 OCR 会被上面的 reserveOCRImage 命中,不重复注入。
 						result = tools.ToolResult{
 							Output:  "当前模型支持视觉,已把该图片内联到对话,请直接查看图片作答,不要再调用 OCR。",
 							Success: true,

@@ -48,7 +48,11 @@ func TestRenderImages_NeverEmptyContent(t *testing.T) {
 		ImagePaths: []string{"/definitely/not/there.png"},
 	}
 	for _, vision := range []bool{true, false} {
-		out := renderConvoImages([]ChatMessage{imageOnly}, vision)[0]
+		rendered, err := new(imageTurn).renderConvoImages([]ChatMessage{imageOnly}, vision)
+		if err == nil {
+			t.Fatal("missing attachment must be reported")
+		}
+		out := rendered[0]
 		if strings.TrimSpace(out.Content) == "" && len(out.ContentParts) == 0 {
 			t.Errorf("vision=%v:渲染出了空内容的 user 消息 → 会被 API 400 拒绝", vision)
 		}

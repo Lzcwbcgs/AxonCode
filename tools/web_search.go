@@ -53,6 +53,9 @@ func WebSearch(args map[string]any) ToolResult {
 		//   captcha → IP 被 Bing 反爬限频,换网络/等一会
 		//   其它    → 真的连不上 Bing,或 Bing 改 DOM 解不出来
 		suffix := "可能是当前网络无法访问 Bing,稍后重试或检查网络。"
+		if errors.Is(err, errNetworkDenied) {
+			return ToolResult{Output: err.Error()}
+		}
 		if errors.Is(err, errCaptcha) {
 			suffix = "Bing 反爬把请求识别成机器人,把你的 IP 暂时限频了。\n" +
 				"建议:① 换个网络(VPN / 移动热点);② 稍等几分钟让限频过期;③ 如频繁触发,后续可能要换搜索后端。"
@@ -94,6 +97,9 @@ func (b *bingProvider) search(query string, n int) ([]webResult, error) {
 		if err == nil && len(results) > 0 {
 			return results, nil
 		}
+		if errors.Is(err, errNetworkDenied) {
+			return nil, err
+		}
 		lastErr = err
 	}
 	if lastErr == nil {
@@ -130,8 +136,9 @@ func getBingClient() *http.Client {
 	bingClientOnce.Do(func() {
 		jar, _ := cookiejar.New(nil)
 		bingClient = &http.Client{
-			Jar:     jar,
-			Timeout: 12 * time.Second,
+			Jar:       jar,
+			Transport: newHostNetwork(),
+			Timeout:   12 * time.Second,
 		}
 	})
 	return bingClient

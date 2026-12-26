@@ -7,6 +7,7 @@ package ocr
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -78,6 +79,15 @@ type Result struct {
 // Recognize 对单张图片做端到端 OCR,返回每个文本块的文字与原图坐标。
 // 第一次调用会加载模型 (慢,~几百毫秒),后续调用复用同一 session。
 func (o *OCR) Recognize(imagePath string) ([]Result, error) {
+	img, err := loadImage(imagePath)
+	if err != nil {
+		return nil, fmt.Errorf("load image: %w", err)
+	}
+
+	return o.recognize(img)
+}
+
+func (o *OCR) recognize(img *image.NRGBA) ([]Result, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -86,11 +96,6 @@ func (o *OCR) Recognize(imagePath string) ([]Result, error) {
 	}
 	if o.loadErr != nil {
 		return nil, o.loadErr
-	}
-
-	img, err := loadImage(imagePath)
-	if err != nil {
-		return nil, fmt.Errorf("load image: %w", err)
 	}
 
 	boxes, err := o.runDet(img)
@@ -121,7 +126,15 @@ func (o *OCR) Recognize(imagePath string) ([]Result, error) {
 // RecognizeText 拼接 Recognize 返回的所有文字成一个字符串,
 // 同一行的 box 用空格分隔,跨行用换行。供 tool calling 直接拿。
 func (o *OCR) RecognizeText(imagePath string) (string, error) {
-	results, err := o.Recognize(imagePath)
+	return joinText(o.Recognize(imagePath))
+}
+
+// RecognizeImageText uses the already authorized snapshot without reopening its path.
+func (o *OCR) RecognizeImageText(img image.Image) (string, error) {
+	return joinText(o.recognize(toNRGBA(img)))
+}
+
+func joinText(results []Result, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
