@@ -149,7 +149,7 @@ func (m model) project(u app.Update) (tea.Model, tea.Cmd) {
 	case "compacting":
 		m.compacting, m.compactingFG = true, true
 		return m, m.spinner.Tick
-	case "compacted":
+	case "compacted", "compact_failed":
 		m.compacting, m.compactingFG = false, false
 		m.syncState(u.State)
 		if u.Text != "" {

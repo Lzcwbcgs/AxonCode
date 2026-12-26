@@ -300,6 +300,7 @@ type chatRequest struct {
 	StreamOptions *streamOptions         `json:"stream_options,omitempty"`
 	Messages      []ChatMessage          `json:"messages"`
 	Tools         []tools.OpenAIToolSpec `json:"tools,omitempty"`
+	ToolChoice    string                 `json:"tool_choice,omitempty"`
 	// 推理参数 —— **两个并列的顶层字段**(对照 DeepSeek 官方文档):
 	//
 	//   {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}
@@ -396,56 +397,26 @@ type sseChunk struct {
 	Usage *UsageInfo `json:"usage,omitempty"`
 }
 
-// chatResponse 非流式响应的完整结构。
+var (
+	errInvalidTextResponse = errors.New("无效的文本响应")
+	errToolChoiceRejected  = errors.New("端点拒绝 tool_choice")
+)
+
 type chatResponse struct {
+	Error   json.RawMessage `json:"error"`
 	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
+			Content      string            `json:"content"`
+			ToolCalls    []json.RawMessage `json:"tool_calls"`
+			FunctionCall json.RawMessage   `json:"function_call"`
 		} `json:"message"`
 	} `json:"choices"`
 }
 
-// CallOnce 发起一次非流式 chat completion 调用,直接返回 content 文本。
-// 不带 tools 参数,适用于摘要生成等一次性文本生成场景。
+// CallOnce 发起一次不带工具的非流式文本请求。
 func CallOnce(ctx context.Context, apiKey, baseURL, modelID string, convo []ChatMessage, maxTokens int) (string, error) {
-	body, err := json.Marshal(chatRequest{
-		Model:     modelID,
-		MaxTokens: maxTokens,
-		Stream:    false,
-		Messages:  convo,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
-	}
-
-	var result chatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("no choices in response")
-	}
-	return result.Choices[0].Message.Content, nil
+	return callText(ctx, apiKey, baseURL, chatRequest{Model: modelID, MaxTokens: maxTokens, Messages: convo})
 }
 
 // CallWithTools 与 CallOnce 类似(非流式、返回 content),但额外带上 tools 参数。
@@ -457,13 +428,69 @@ func CallWithTools(ctx context.Context, apiKey, baseURL, modelID string, convo [
 	// 上下文只涨不降(issue #201)。且主路径实际发送(并被缓存)的前缀是修复后的形态,
 	// 这里做同样的变换,前缀才逐字节一致、缓存才命中。正常历史下两者都是 no-op。
 	convo = sanitizeToolPairs(repairToolCallArgs(convo))
-	body, err := json.Marshal(chatRequest{
-		Model:     modelID,
-		MaxTokens: maxTokens,
-		Stream:    false,
-		Messages:  convo,
-		Tools:     toolSpecs,
-	})
+	request := chatRequest{Model: modelID, MaxTokens: maxTokens, Messages: convo, Tools: toolSpecs}
+	// 工具定义仅用于复用前缀，摘要请求不允许模型调用工具。
+	if len(toolSpecs) > 0 {
+		request.ToolChoice = "none"
+	}
+	text, err := callText(ctx, apiKey, baseURL, request)
+	// 部分兼容端点拒绝 tool_choice。只回退一次，同时去掉工具表，
+	// 保留原消息、超时和响应校验，不给模型开放工具调用。
+	if errors.Is(err, errToolChoiceRejected) {
+		return CallOnce(ctx, apiKey, baseURL, modelID, convo, maxTokens)
+	}
+	return text, err
+}
+
+// 结构化错误只检查参数名和错误消息，避免请求回显中的字段名引起误重试。
+func rejectsToolChoice(body []byte) bool {
+	var result struct {
+		Message string
+		Error   json.RawMessage
+		Detail  json.RawMessage
+	}
+	if json.Unmarshal(body, &result) != nil {
+		return bytes.Contains(bytes.ToLower(body), []byte("tool_choice"))
+	}
+	mentionsChoice := func(s string) bool { return strings.Contains(strings.ToLower(s), "tool_choice") }
+	var diagnostic struct{ Param, Message string }
+	if len(result.Error) > 0 {
+		if json.Unmarshal(result.Error, &diagnostic) != nil {
+			// 部分服务直接把错误消息放在 error 字符串中。
+			_ = json.Unmarshal(result.Error, &diagnostic.Message)
+		}
+		if diagnostic.Param != "" {
+			return diagnostic.Param == "tool_choice"
+		}
+	}
+	if mentionsChoice(diagnostic.Message) || mentionsChoice(result.Message) {
+		return true
+	}
+	if len(result.Detail) == 0 {
+		return false
+	}
+
+	// detail 既可能是纯文本，也可能是一组字段校验错误。忽略 input 中回显的请求。
+	var detail string
+	if json.Unmarshal(result.Detail, &detail) == nil {
+		return mentionsChoice(detail)
+	}
+	var fields []struct {
+		Loc []any
+		Msg string
+	}
+	if json.Unmarshal(result.Detail, &fields) == nil {
+		for _, field := range fields {
+			if slices.Contains(field.Loc, any("tool_choice")) || mentionsChoice(field.Msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func callText(ctx context.Context, apiKey, baseURL string, request chatRequest) (string, error) {
+	body, err := json.Marshal(request)
 	if err != nil {
 		return "", err
 	}
@@ -483,16 +510,33 @@ func CallWithTools(ctx context.Context, apiKey, baseURL, modelID string, convo [
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest && request.ToolChoice == "none" && rejectsToolChoice(b) {
+			return "", errToolChoiceRejected
+		}
 		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
 	}
 	var result chatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errInvalidTextResponse, err)
+	}
+	if len(result.Error) > 0 && string(result.Error) != "null" {
+		return "", fmt.Errorf("%w: 服务端返回错误: %s", errInvalidTextResponse, result.Error)
 	}
 	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("no choices in response")
+		return "", fmt.Errorf("%w: 缺少 choices", errInvalidTextResponse)
 	}
-	return result.Choices[0].Message.Content, nil
+	choice := result.Choices[0]
+	msg := choice.Message
+	if len(msg.ToolCalls) > 0 || (len(msg.FunctionCall) > 0 && string(msg.FunctionCall) != "null") {
+		return "", fmt.Errorf("%w: 返回了工具调用", errInvalidTextResponse)
+	}
+	// 兼容省略结束原因及透传正常结束标记的端点。未知标记无法确认摘要完整。
+	switch choice.FinishReason {
+	case "", "stop", "end_turn", "stop_sequence":
+		return msg.Content, nil
+	default:
+		return "", fmt.Errorf("%w: finish_reason=%s", errInvalidTextResponse, choice.FinishReason)
+	}
 }
 
 // MarshalToolSpecs 把工具 specs 序列化成 JSON 字符串,供快照持久化(逐字节)。

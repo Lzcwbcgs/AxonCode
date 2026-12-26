@@ -97,7 +97,7 @@ func (h *Hub) project(u app.Update) {
 		}
 		h.Broadcast(Event{Kind: "sessions", Sessions: out})
 
-	case "compacted":
+	case "compacted", "compact_failed":
 		if u.Text != "" {
 			h.Broadcast(Event{Kind: "notice", Text: u.Text})
 		}

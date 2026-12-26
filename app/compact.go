@@ -92,13 +92,18 @@ func (s *Service) compress(manual, shadow bool) {
 		if s.closed {
 			return
 		}
+		kind := "compact_failed"
 		var note string
 		if err == nil {
 			if e := s.checkpoint(summary, cut); e != nil {
 				note = e.Error()
 			} else {
+				kind = "compacted"
 				note = fmt.Sprintf("已压缩 %d 轮对话", turns)
 			}
+		} else if errors.Is(err, agent.ErrInvalidSummary) {
+			// 无效摘要不能触发手动回收兜底，否则仍会覆盖原检查点。
+			note = RecoveryNote(err.Error(), 0, 0)
 		} else if manual {
 			note = RecoveryNote(err.Error(), 0, 0)
 			if n, freed := agent.ReclaimToolOutputs(h, w); n > 0 {
@@ -111,7 +116,7 @@ func (s *Service) compress(manual, shadow bool) {
 				}
 			}
 		}
-		s.emit(Update{Kind: "compacted", State: s.snapshot(), Text: note})
+		s.emit(Update{Kind: kind, State: s.snapshot(), Text: note})
 		s.next()
 	}()
 }
@@ -124,7 +129,10 @@ func (s *Service) refreshUsage() {
 }
 
 func (s *Service) checkpoint(summary string, cut int) error {
-	if cut <= 0 || cut > len(s.state.History) || summary == "" {
+	if _, err := agent.ValidateSummary(summary); err != nil {
+		return err
+	}
+	if cut <= 0 || cut > len(s.state.History) {
 		return errors.New("压缩结果已过期")
 	}
 	mgr := s.cfg.Session
@@ -156,6 +164,10 @@ func (s *Service) applyShadow() {
 	cp, cut := mgr.LoadShadow()
 	if cp != "" && cp != s.state.Summary && cut > 0 && cut <= len(s.state.History) {
 		if err := s.checkpoint(cp, cut); err != nil {
+			if errors.Is(err, agent.ErrInvalidSummary) {
+				// 只丢弃确定无效的影子，存储失败时仍保留它供后续重试。
+				mgr.ClearShadow()
+			}
 			s.notice(err.Error())
 		}
 	}
