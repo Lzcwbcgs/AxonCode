@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 )
@@ -44,6 +45,14 @@ func CanonicalWorkspace(dir string) (string, error) {
 	}
 	if !info.IsDir() {
 		return "", fmt.Errorf("工作区不是目录: %s", dir)
+	}
+	// macOS 的 EvalSymlinks 可能保留传入的大小写。同一系统上也可能挂载
+	// 区分大小写的卷，只在两种拼写确实指向同一目录时采用小写键。
+	if runtime.GOOS == "darwin" {
+		folded := strings.ToLower(path)
+		if other, err := os.Stat(folded); err == nil && os.SameFile(info, other) {
+			return folded, nil
+		}
 	}
 	return path, nil
 }

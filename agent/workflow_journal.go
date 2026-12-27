@@ -21,9 +21,10 @@ type workflowJournal struct {
 }
 
 type wfJournalFile struct {
-	path string // 空路径表示只在内存中缓存
-	mu   sync.Mutex
-	m    map[wfJournalStep]string
+	path     string // 空路径表示只在内存中缓存
+	mu       sync.Mutex
+	m        map[wfJournalStep]string
+	writeErr error // 首次追加失败后停止写入，避免继续拼接可能损坏的尾行
 }
 
 type wfJournalStep struct {
@@ -62,12 +63,14 @@ func openWorkflowJournal(workspace string, script *workflow.Script, args any) (*
 	if err != nil {
 		return j, 0, false
 	}
-	key, err := journalKey([]byte(root), script.Name, args)
+	// 同名脚本可能同时运行不同版本。只校验文件头无法隔离已打开的旧版本的 Put 和 Discard。
+	sourceHash := sha256.Sum256([]byte(script.Source))
+	key, err := journalKey([]byte(root), script.Name, sourceHash, args)
 	if err != nil {
 		return j, 0, false
 	}
 	path := filepath.Join(home, ".axoncode", "workflows", ".journal", "v2", key+".jsonl")
-	header := fmt.Sprintf(`{"script_hash":"%x"}`, sha256.Sum256([]byte(script.Source)))
+	header := fmt.Sprintf(`{"script_hash":"%x"}`, sourceHash)
 	if err := j.load(path, header); err != nil {
 		return j, len(j.m), false
 	}
@@ -75,7 +78,7 @@ func openWorkflowJournal(workspace string, script *workflow.Script, args any) (*
 	return j, len(j.m), true
 }
 
-// 父脚本变化会重置整个文件。子脚本、参数或调用次序变化只影响对应子调用。
+// 父脚本版本由文件隔离。子脚本、参数或调用次序变化只影响对应子调用。
 func (j *workflowJournal) child(index int, script *workflow.Script, args any) *workflowJournal {
 	scope, err := journalKey(j.scope, index, script.Name, sha256.Sum256([]byte(script.Source)), args)
 	if err != nil {
@@ -130,12 +133,17 @@ func (j *workflowJournal) Put(seq int, result string) {
 	defer j.mu.Unlock()
 	step := wfJournalStep{Scope: j.scope, Seq: seq}
 	j.m[step] = result
-	if j.path == "" {
+	if j.path == "" || j.writeErr != nil {
 		return
 	}
 	line, err := json.Marshal(wfJournalEntry{wfJournalStep: step, Result: result})
 	if err == nil {
-		_ = appendJournalLine(j.path, line)
+		err = appendJournalLine(j.path, line)
+	}
+	j.writeErr = err
+	if os.IsNotExist(err) {
+		// 日志已被清理，不重建，也不在成功时删除同一路径下后续新建的日志。
+		j.path = ""
 	}
 }
 
@@ -144,9 +152,11 @@ func appendJournalLine(path string, line []byte) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	if _, err = f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Discard 在顶层成功后一次清理父子步骤。

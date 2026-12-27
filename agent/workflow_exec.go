@@ -252,6 +252,10 @@ func runWorkflowWithProgress(
 	}
 
 	result, err := runWorkflowEmitting(ctx, models, mode, workspace, skillCatalog, script, args, journal, prog, emitText, 0)
+	// 父子调用及 parallel 的 worker 均已结束，统一报告一次持久化失败。
+	if journal.writeErr != nil {
+		emitText(fmt.Sprintf("⚠ 续跑日志写入失败，部分步骤可能在重试时重新执行：%v\n\n", journal.writeErr))
+	}
 	if err != nil {
 		return "", err
 	}

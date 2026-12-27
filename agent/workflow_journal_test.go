@@ -91,8 +91,20 @@ func TestWorkflowJournal_WorkspaceAliases(t *testing.T) {
 		}
 	}
 	check("./Project/../Project/")
+	if err := os.Mkdir("project", 0o700); err == nil {
+		// 区分大小写的卷允许两份同名不同大小写的工作区并存。
+		if _, count, persisted := openWorkflowJournal("project", script, nil); !persisted || count != 0 {
+			t.Fatalf("distinct workspace: persisted=%v, count=%d", persisted, count)
+		}
+	} else if os.IsExist(err) {
+		check("project")
+		if runtime.GOOS == "windows" {
+			check(strings.ToUpper(workspace))
+		}
+	} else {
+		t.Fatal(err)
+	}
 	if runtime.GOOS == "windows" {
-		check(strings.ToUpper(workspace))
 		if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "alias", workspace).CombinedOutput(); err != nil {
 			t.Fatalf("create junction: %v: %s", err, out)
 		}
@@ -218,15 +230,54 @@ func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
 	if r, ok := j2.Get(1); !ok || r != "r1" {
 		t.Fatalf("Get(1) = %q,%v", r, ok)
 	}
+}
 
-	// 脚本变了 → 旧 journal 作废,从头来。
-	script.Source += "// changed"
-	j3, cached, _ := openWorkflowJournal(workspace, script, args)
-	if cached != 0 {
-		t.Fatalf("脚本变更应 cached=0(作废), got %d", cached)
+func TestWorkflowJournal_InterleavedScriptVersions(t *testing.T) {
+	workflowTestHome(t)
+	workspace := t.TempDir()
+	v1 := &workflow.Script{Name: "report", Source: "first version"}
+	v2 := &workflow.Script{Name: "report", Source: "second version"}
+	first, _, _ := openWorkflowJournal(workspace, v1, nil)
+	first.Put(0, "old-0")
+	second, cached, persisted := openWorkflowJournal(workspace, v2, nil)
+	if !persisted || cached != 0 {
+		t.Fatalf("new version: persisted=%v, cached=%d", persisted, cached)
 	}
-	if _, ok := j3.Get(0); ok {
-		t.Fatal("脚本变更后不应命中旧缓存")
+	second.Put(0, "new-0")
+	first.Put(1, "old-1")
+
+	resumed, count, _ := openWorkflowJournal(workspace, v2, nil)
+	if got, ok := resumed.Get(0); count != 1 || !ok || got != "new-0" {
+		t.Errorf("second version: count=%d, first step=%q, %v", count, got, ok)
+	}
+	resumed.Discard()
+	original, count, _ := openWorkflowJournal(workspace, v1, nil)
+	if got, ok := original.Get(1); count != 2 || !ok || got != "old-1" {
+		t.Errorf("first version after second completed: count=%d, second step=%q, %v", count, got, ok)
+	}
+}
+
+func TestWorkflowJournal_RemovedDuringRun(t *testing.T) {
+	workflowTestHome(t)
+	workspace := t.TempDir()
+	script := &workflow.Script{Name: "report", Source: "source"}
+	j, _, _ := openWorkflowJournal(workspace, script, nil)
+	if err := os.Remove(j.path); err != nil {
+		t.Fatal(err)
+	}
+	child := j.child(0, &workflow.Script{Name: "child"}, nil)
+	child.Put(0, "local")
+	if got, ok := child.Get(0); !ok || got != "local" || !os.IsNotExist(j.writeErr) {
+		t.Fatalf("child result=%q, ok=%v, shared write error=%v", got, ok, j.writeErr)
+	}
+	// 新实例创建了同路径日志。旧实例发现删除后不应继续写入或清理它。
+	next, _, _ := openWorkflowJournal(workspace, script, nil)
+	next.Put(0, "new")
+	j.Put(0, "old")
+	j.Discard()
+	reloaded, _, _ := openWorkflowJournal(workspace, script, nil)
+	if got, ok := reloaded.Get(0); !ok || got != "new" {
+		t.Fatalf("new journal after old run finished = %q, %v", got, ok)
 	}
 }
 
