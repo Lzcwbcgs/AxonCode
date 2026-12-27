@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"axoncode/tools"
 
@@ -28,21 +29,57 @@ var ErrCompactTooFewTurns = errors.New("对话轮数不足,无需压缩")
 // ErrInvalidSummary 表示模型未返回可替换历史的摘要。不能对原历史做回收或裁切。
 var ErrInvalidSummary = errors.New("压缩摘要无效")
 
-// 只在判定正文时剥离引用和列表标记，保留原摘要的排版。
-var summaryPrefix = regexp.MustCompile(`^(?:>[\s\p{Z}]*|(?:[-+*]|[0-9]+[.)、])(?:[\s\p{Z}]+|$))+`)
+// 每次只取一个前缀，允许引用、标题、强调和编号交错出现。编号必须带分隔符。
+const summaryOrdinal = `(?:[0-9０-９]+|[零〇一二三四五六七八九十百千两]+)`
+
+var summaryPrefix = regexp.MustCompile(`^(?:` +
+	`[\s\p{Z}>*_]+|(?:[-+]|#{1,6})(?:[\s\p{Z}]|$)|` + // Markdown
+	`[（(]` + summaryOrdinal + `[）)]|【` + summaryOrdinal + `】|〔` + summaryOrdinal + `〕|` +
+	`第?` + summaryOrdinal + `[、)）.．，])`)
+
+// 省略冒号时只识别整行的已知模式，不把“最后模式 auto 已验证”等正文当作元数据。
+var summaryModeWithoutColon = regexp.MustCompile(`^最后模式[*_]*[\s\p{Z}]+[*_]*(?i:auto|plan)[*_]*$`)
+
+// summaryContent 仅用于校验，原文仍用于保存和展示。
+func summaryContent(line string) string {
+	for {
+		prefix := summaryPrefix.FindString(line)
+		if prefix == "" {
+			return line
+		}
+		rest := line[len(prefix):]
+		// 允许 1.任务目标，但保留小数、版本号及带千位分隔符的数字。
+		switch sep, _ := utf8.DecodeLastRuneInString(prefix); sep {
+		case '.', '．', '，':
+			r, _ := utf8.DecodeRuneInString(rest)
+			if unicode.IsDigit(r) {
+				return line
+			}
+		}
+		line = rest
+	}
+}
 
 // summaryText 去掉两端的空白和标记。保留正文内部的标点，例如 N/A 中的斜杠。
 func summaryText(line string) string {
 	return strings.TrimFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 }
 
+func summaryHasValue(line string) bool {
+	text := summaryText(line)
+	return text != "" && text != "无" && text != "暂无" && !strings.EqualFold(text, "N/A") && !strings.EqualFold(text, "None")
+}
+
 // ValidateSummary 检查摘要是否有正文，同时识别模式行。旧版影子摘要可能只有模式行。
 func ValidateSummary(summary string) (hasMode bool, err error) {
 	hasBody := false
 	for line := range strings.Lines(summary) {
-		line = strings.TrimSpace(line)
-		line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
+		line = summaryContent(strings.TrimSpace(line))
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			continue
+		}
+		if summaryModeWithoutColon.MatchString(line) {
+			hasMode = true
 			continue
 		}
 
@@ -50,15 +87,12 @@ func ValidateSummary(summary string) (hasMode bool, err error) {
 		label, value, _ := strings.Cut(strings.Replace(line, "：", ":", 1), ":")
 		switch summaryText(label) {
 		case "最后模式":
-			hasMode = hasMode || summaryText(value) != ""
+			hasMode = hasMode || summaryHasValue(summaryContent(value))
 			continue
-		case "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
-			line = strings.TrimSpace(value)
-			line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
+		case "总结", "摘要", "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
+			line = summaryContent(value)
 		}
-		// 只过滤独立占位词，不对有效短句设置最小字数。
-		text := summaryText(line)
-		if text != "" && text != "无" && !strings.EqualFold(text, "N/A") {
+		if summaryHasValue(line) {
 			hasBody = true
 		}
 	}
