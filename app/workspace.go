@@ -113,6 +113,9 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 }
 
 func (w *Workspace) Close() {
+	if w.MCP != nil {
+		w.MCP.Close()
+	}
 	w.Service.Close()
 	closeTools()
 }
@@ -121,8 +124,7 @@ func (w *Workspace) AddMCP(cfg mcp.ServerConfig) error {
 	if err := mcp.AddServer(cfg); err != nil {
 		return err
 	}
-	go w.MCP.Connect(cfg)
-	return nil
+	return w.MCP.ConnectAsync(cfg)
 }
 
 func (w *Workspace) DeleteMCP(name string) error {

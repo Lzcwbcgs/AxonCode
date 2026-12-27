@@ -98,7 +98,7 @@ func TestManager_CallToolAutoRestartsOnDeadConnection(t *testing.T) {
 	// 模拟 sendPayload 写超时触发的强制 close:手动 close 现有 client,
 	// 但不从 m.clients 移除(精确还原超时后状态:transport 死了但 map 里还在)。
 	c, _ := m.getClient("fake")
-	c.Close() // 现在调 CallTool 会拿到"MCP 连接已关闭",触发 looksLikeDeadConnection
+	c.Close() // 调用前已经关闭，可确定请求尚未发送。
 
 	out, err := m.callToolWithRestart("fake", "echo", map[string]any{"text": "auto-recovered"})
 	if err != nil {
