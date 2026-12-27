@@ -45,6 +45,7 @@ func TestCompressionCheckpointReload(t *testing.T) {
 			{"automatic", `{"content":null}`, false, true},
 			{"placeholders", `{"content":"## 任务目标：无\n## 当前进度：N/A\n1.\n最后模式: plan"}`, false, false},
 			{"numbered template", `{"content":"1、任务目标：无\n2、当前进度：无\n最后模式: plan"}`, false, false},
+			{"fullwidth template", `{"content":"**总结**：暂无\n１．任务目标：无\n二.当前进度：无\n【三】最后模式：auto"}`, false, false},
 			{"automatic numbered template", `{"content":"## 总结\n一、任务目标：暂无\n二、当前进度：**None**\n> （三）最后模式：auto"}`, false, true},
 			{"valid", `{"content":"updated checkpoint"}`, true, false},
 		} {

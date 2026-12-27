@@ -34,25 +34,28 @@ const summaryOrdinal = `(?:[0-9０-９]+|[零〇一二三四五六七八九十�
 
 var summaryPrefix = regexp.MustCompile(`^(?:` +
 	`[\s\p{Z}>*_]+|(?:[-+]|#{1,6})(?:[\s\p{Z}]|$)|` + // Markdown
-	`[（(]` + summaryOrdinal + `[）)]|` + // (1)、（一）
-	summaryOrdinal + `[、)）]|[0-9０-９]+\.)`) // 1、十一、1) 或 1.
+	`[（(]` + summaryOrdinal + `[）)]|【` + summaryOrdinal + `】|〔` + summaryOrdinal + `〕|` +
+	`第?` + summaryOrdinal + `[、)）.．，])`)
+
+// 省略冒号时只识别整行的已知模式，不把“最后模式 auto 已验证”等正文当作元数据。
+var summaryModeWithoutColon = regexp.MustCompile(`^最后模式[*_]*[\s\p{Z}]+[*_]*(?i:auto|plan)[*_]*$`)
 
 // summaryContent 仅用于校验，原文仍用于保存和展示。
-func summaryContent(line string) (content string, heading bool) {
+func summaryContent(line string) string {
 	for {
 		prefix := summaryPrefix.FindString(line)
 		if prefix == "" {
-			return line, heading
+			return line
 		}
 		rest := line[len(prefix):]
-		// 允许 1.任务目标，但不能把 3.14 或 1.2.3 的首段当作编号。
-		if strings.HasSuffix(prefix, ".") && len(rest) > 0 {
+		// 允许 1.任务目标，但保留小数、版本号及带千位分隔符的数字。
+		switch sep, _ := utf8.DecodeLastRuneInString(prefix); sep {
+		case '.', '．', '，':
 			r, _ := utf8.DecodeRuneInString(rest)
 			if unicode.IsDigit(r) {
-				return line, heading
+				return line
 			}
 		}
-		heading = heading || prefix[0] == '#'
 		line = rest
 	}
 }
@@ -71,25 +74,23 @@ func summaryHasValue(line string) bool {
 func ValidateSummary(summary string) (hasMode bool, err error) {
 	hasBody := false
 	for line := range strings.Lines(summary) {
-		line, heading := summaryContent(strings.TrimSpace(line))
+		line = summaryContent(strings.TrimSpace(line))
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			continue
+		}
+		if summaryModeWithoutColon.MatchString(line) {
+			hasMode = true
 			continue
 		}
 
 		// 模板允许分节标题独占一行，也允许模型把正文直接写在标题后面。
 		label, value, _ := strings.Cut(strings.Replace(line, "：", ":", 1), ":")
-		value, _ = summaryContent(value)
 		switch summaryText(label) {
 		case "最后模式":
-			hasMode = hasMode || summaryHasValue(value)
+			hasMode = hasMode || summaryHasValue(summaryContent(value))
 			continue
-		case "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
-			line = value
-		case "总结", "摘要":
-			// 仅忽略通用 Markdown 标题，保留其他短标题及标题内正文。
-			if heading {
-				line = value
-			}
+		case "总结", "摘要", "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
+			line = summaryContent(value)
 		}
 		if summaryHasValue(line) {
 			hasBody = true
