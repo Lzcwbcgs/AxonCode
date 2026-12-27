@@ -10,15 +10,14 @@ import (
 )
 
 func TestWorkflowJournal_CancelAfterRunBeforeDiscard(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	workflowTestHome(t)
+	workspace := t.TempDir()
 	script := &workflow.Script{
 		Name:   "cancel-before-discard",
 		Source: `export default async function main() { return "finished"; }`,
 		Steps:  []workflow.ExpectedStep{{Label: "saved"}},
 	}
-	journal, _, persisted := openWorkflowJournal(script, nil, "")
+	journal, _, persisted := openWorkflowJournal(workspace, script, nil)
 	if !persisted {
 		t.Fatal("journal was not persisted")
 	}
@@ -26,7 +25,7 @@ func TestWorkflowJournal_CancelAfterRunBeforeDiscard(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var snapshotSeen bool
-	got, err := runWorkflowWithProgress(ctx, ModelConfig{}, AgentMode_Auto, t.TempDir(), "", script, nil,
+	got, err := runWorkflowWithProgress(ctx, ModelConfig{}, AgentMode_Auto, workspace, "", script, nil,
 		func(text string) {
 			if strings.Contains(text, "**\u25a0 ") {
 				snapshotSeen = true
@@ -36,7 +35,7 @@ func TestWorkflowJournal_CancelAfterRunBeforeDiscard(t *testing.T) {
 	if !snapshotSeen || !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %q, %v; snapshot=%v, want context.Canceled after snapshot", got, err, snapshotSeen)
 	}
-	reloaded, count, persisted := openWorkflowJournal(script, nil, "")
+	reloaded, count, persisted := openWorkflowJournal(workspace, script, nil)
 	if !persisted || count != 1 {
 		t.Fatalf("journal after cancellation: persisted=%v, count=%d", persisted, count)
 	}

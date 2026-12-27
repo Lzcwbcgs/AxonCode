@@ -1,133 +1,157 @@
 package agent
 
 import (
-	"axoncode/workflow"
+	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+
+	"axoncode/tools"
+	"axoncode/workflow"
 )
 
-// openWorkflowJournal 按 (script 名 + args + 脚本内容 + salt) 打开/新建 resume journal,
-// 返回它、已缓存步骤数、以及是否成功落盘(persisted=false 表示目录不可写,本次无法 resume)。
-// 总返回非 nil journal(不可写时退化为「只在内存」,不报错、不 panic)。
-//
-// salt 用于区分「同一父 workflow 里对同名+同 args 子 workflow 的多次嵌套调用」——否则它们会
-// 共用同一 journal 文件、第二次命中第一次的缓存。顶层传 ""。
-func openWorkflowJournal(script *workflow.Script, args any, salt string) (*workflowJournal, int, bool) {
-	home, _ := os.UserHomeDir()
-	argsJSON, _ := json.Marshal(args)
-	return loadWorkflowJournal(home, script.Name, script.Source, argsJSON, salt)
-}
-
-// workflowJournal 是 resume 的磁盘存储:把每个成功 agent 的结果按执行序号(seq)落盘成 JSONL,
-// 中断/失败后重跑同一 workflow(同名 + 同 args + 同脚本)时,已完成的 seq 命中缓存不再真跑。
-//
-// 文件:~/.axoncode/workflows/.journal/<name>.<argsHash>.jsonl
-//   - 第一行 header:{"script_hash":"…"}(脚本变了则旧 journal 作废,从头来)
-//   - 其后每行一条:{"seq":N,"result":"…"}(追加写,O(1)/条,中断安全)
-//
-// 实现 workflow.ResultStore 接口。Get/Put 并发安全(parallel 会并发回调)。
+// 父子调用共享一个文件和锁。每次 workflow.Run 的步骤序号都从 0 开始，
+// 因此用 (调用作用域, seq) 标识步骤，空作用域只留给顶层。
 type workflowJournal struct {
-	path string
-	mu   sync.Mutex
-	m    map[int]string
+	*wfJournalFile
+	scope string
 }
 
-// jsonl 行类型
+type wfJournalFile struct {
+	path string // 空路径表示只在内存中缓存
+	mu   sync.Mutex
+	m    map[wfJournalStep]string
+}
+
+type wfJournalStep struct {
+	Scope string `json:"scope,omitempty"`
+	Seq   int    `json:"seq"`
+}
+
 type wfJournalEntry struct {
-	Seq    int    `json:"seq"`
+	wfJournalStep
 	Result string `json:"result"`
 }
 
-// loadWorkflowJournal 打开/新建一个 journal,返回它、「已缓存的步骤数」(>0 表示这是一次 resume)、
-// 以及是否成功落盘(persisted)。脚本变化(scriptHash 不匹配)→ 旧结果作废、文件重置。
-func loadWorkflowJournal(home, name, scriptSource string, argsJSON []byte, salt string) (*workflowJournal, int, bool) {
-	dir := filepath.Join(home, ".axoncode", "workflows", ".journal")
-	argsSum := sha256.Sum256(argsJSON)
-	scriptHash := hashHex(scriptSource, 16)
-	fname := fmt.Sprintf("%s.%s", name, hex.EncodeToString(argsSum[:])[:8])
-	if salt != "" {
-		fname += "." + salt // 区分同名+同 args 的多次嵌套调用
-	}
-	path := filepath.Join(dir, fname+".jsonl")
+func newWorkflowJournal() *workflowJournal {
+	return &workflowJournal{wfJournalFile: &wfJournalFile{m: make(map[wfJournalStep]string)}}
+}
 
-	j := &workflowJournal{path: path, m: map[int]string{}}
-	header := `{"script_hash":"` + scriptHash + `"}`
+// JSON 数组保留各字段的边界，map 参数按键排序。路径按原始字节编码，
+// 避免 Unix 上不同的非 UTF-8 路径在 JSON 编码时被替换成相同的字符串。
+func journalKey(parts ...any) (string, error) {
+	data, err := json.Marshal(parts)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
 
-	resumed := false
-	if data, err := os.ReadFile(path); err == nil {
-		lines := strings.Split(string(data), "\n")
-		var h struct {
-			ScriptHash string `json:"script_hash"`
-		}
-		if len(lines) > 0 && json.Unmarshal([]byte(lines[0]), &h) == nil && h.ScriptHash == scriptHash {
-			for _, ln := range lines[1:] {
-				if strings.TrimSpace(ln) == "" {
-					continue
-				}
-				var e wfJournalEntry
-				if json.Unmarshal([]byte(ln), &e) == nil {
-					j.m[e.Seq] = e.Result
-				}
-			}
-			resumed = true
-		}
-	}
-	if resumed {
-		return j, len(j.m), true // 已有可用文件,落盘可用
-	}
-	// 全新运行或脚本已变:重置文件,只写 header。写失败 → persisted=false(本次无法 resume)。
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// openWorkflowJournal 返回缓存、已有记录数和是否可落盘。无法确认工作区或参数时
+// 只使用内存，绝不退回共享键。旧版日志没有工作区信息，留在原处，不读取或迁移。
+func openWorkflowJournal(workspace string, script *workflow.Script, args any) (*workflowJournal, int, bool) {
+	j := newWorkflowJournal()
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
 		return j, 0, false
 	}
-	if err := os.WriteFile(path, []byte(header+"\n"), 0o644); err != nil {
+	root, err := tools.CanonicalWorkspace(workspace)
+	if err != nil {
 		return j, 0, false
 	}
-	return j, 0, true
+	key, err := journalKey([]byte(root), script.Name, args)
+	if err != nil {
+		return j, 0, false
+	}
+	path := filepath.Join(home, ".axoncode", "workflows", ".journal", "v2", key+".jsonl")
+	header := fmt.Sprintf(`{"script_hash":"%x"}`, sha256.Sum256([]byte(script.Source)))
+	if err := j.load(path, header); err != nil {
+		return j, len(j.m), false
+	}
+	j.path = path
+	return j, len(j.m), true
+}
+
+// 父脚本变化会重置整个文件。子脚本、参数或调用次序变化只影响对应子调用。
+func (j *workflowJournal) child(index int, script *workflow.Script, args any) *workflowJournal {
+	scope, err := journalKey(j.scope, index, script.Name, sha256.Sum256([]byte(script.Source)), args)
+	if err != nil {
+		return newWorkflowJournal()
+	}
+	return &workflowJournal{wfJournalFile: j.wfJournalFile, scope: scope}
+}
+
+func (j *workflowJournal) load(path, header string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	first, rest, _ := bytes.Cut(data, []byte("\n"))
+	if string(first) != header {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(header+"\n"), 0o600)
+	}
+	for line := range bytes.SplitSeq(rest, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var e wfJournalEntry
+		e.Seq = -1
+		if json.Unmarshal(line, &e) == nil && e.Seq >= 0 {
+			j.m[e.wfJournalStep] = e.Result
+		}
+	}
+	// 中断可能发生在记录中间，也可能只差换行。先恢复行边界，
+	// 避免下一次 Put 把有效记录粘到损坏的尾行上。
+	if data[len(data)-1] != '\n' {
+		tail := bytes.LastIndexByte(data, '\n') + 1
+		if !json.Valid(data[tail:]) {
+			return os.Truncate(path, int64(tail))
+		}
+		return appendJournalLine(path, nil)
+	}
+	return nil
 }
 
 func (j *workflowJournal) Get(seq int) (string, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	r, ok := j.m[seq]
+	r, ok := j.m[wfJournalStep{Scope: j.scope, Seq: seq}]
 	return r, ok
 }
 
 func (j *workflowJournal) Put(seq int, result string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.m[seq] = result
-	line, err := json.Marshal(wfJournalEntry{Seq: seq, Result: result})
-	if err != nil {
+	step := wfJournalStep{Scope: j.scope, Seq: seq}
+	j.m[step] = result
+	if j.path == "" {
 		return
 	}
-	// 追加写(O_APPEND):中断也不丢已写的;每条一行。
-	f, err := os.OpenFile(j.path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
-	if err != nil {
-		return
+	line, err := json.Marshal(wfJournalEntry{wfJournalStep: step, Result: result})
+	if err == nil {
+		_ = appendJournalLine(j.path, line)
 	}
-	_, _ = f.Write(append(line, '\n'))
-	_ = f.Close()
 }
 
-// Discard 删除整个 journal(workflow 成功跑完后调用,使下次是全新运行)。
+func appendJournalLine(path string, line []byte) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
+}
+
+// Discard 在顶层成功后一次清理父子步骤。
 func (j *workflowJournal) Discard() {
-	if j == nil {
-		return
+	if j.path != "" {
+		_ = os.Remove(j.path)
 	}
-	_ = os.Remove(j.path)
-}
-
-func hashHex(s string, n int) string {
-	sum := sha256.Sum256([]byte(s))
-	h := hex.EncodeToString(sum[:])
-	if n > 0 && n < len(h) {
-		return h[:n]
-	}
-	return h
 }

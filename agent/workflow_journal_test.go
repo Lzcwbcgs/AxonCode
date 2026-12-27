@@ -2,12 +2,16 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,13 +19,191 @@ import (
 	"axoncode/workflow"
 )
 
-func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
+func workflowTestHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
-	src := `export const meta={name:"j"}; export default async function main(){}`
-	args := []byte(`{"v":"1"}`)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
+func TestWorkflowJournal_WorkspaceIsolation(t *testing.T) {
+	home, a, b := workflowTestHome(t), t.TempDir(), t.TempDir()
+	t.Setenv("AXONCODE_LSP", "off")
+	// 两个工作区加载同一份全局子脚本，父子各有一个已完成步骤。
+	_, err := workflow.Save(filepath.Join(home, ".axoncode", "workflows"), "child",
+		`export default async function main() { return await agent("child"); }`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := &workflow.Script{Name: "parent", Source: `export default async function main(args) {
+  const first = await agent("first");
+  const child = await workflow("child", args);
+  log("checkpoint");
+  return [first, child, await agent("last")].join(",");
+}`}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"choices":[{"delta":{"content":"result-%d"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n", calls.Add(1))
+	}))
+	defer srv.Close()
+	cfg := ModelConfig{Flash: ModelEntry{BaseURL: srv.URL, Model: "test", ContextWindow: 20000, MaxTokens: 1024}}
+	run := func(workspace string, interrupt bool) (string, error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		return runWorkflowWithProgress(ctx, cfg, AgentMode_Auto, workspace, "", script, map[string]int{"x": 1}, func(s string) {
+			if interrupt && strings.Contains(s, "checkpoint") {
+				cancel()
+			}
+		}, func(Event) {})
+	}
+	if _, err := run(a, true); !errors.Is(err, context.Canceled) || calls.Load() != 2 {
+		t.Fatalf("interrupt A: err=%v, calls=%d", err, calls.Load())
+	}
+	if got, err := run(b, false); err != nil || got != "result-3,result-4,result-5" {
+		t.Fatalf("fresh B: got %q, err=%v, calls=%d", got, err, calls.Load())
+	}
+	if got, err := run(a, false); err != nil || got != "result-1,result-2,result-6" {
+		t.Fatalf("resume A: got %q, err=%v, calls=%d", got, err, calls.Load())
+	}
+	if got, err := run(a, false); err != nil || got != "result-7,result-8,result-9" {
+		t.Fatalf("fresh A after success: got %q, err=%v", got, err)
+	}
+}
+
+func TestWorkflowJournal_WorkspaceAliases(t *testing.T) {
+	workflowTestHome(t)
+	base := t.TempDir()
+	t.Chdir(base)
+	workspace := filepath.Join(base, "Project")
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := &workflow.Script{Name: "report", Source: "source"}
+	j, _, _ := openWorkflowJournal(workspace, script, nil)
+	j.Put(0, "saved")
+	check := func(alias string) {
+		t.Helper()
+		resumed, _, _ := openWorkflowJournal(alias, script, nil)
+		if got, ok := resumed.Get(0); !ok || got != "saved" {
+			t.Errorf("alias %q: got %q, %v", alias, got, ok)
+		}
+	}
+	check("./Project/../Project/")
+	if runtime.GOOS == "windows" {
+		check(strings.ToUpper(workspace))
+		if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "alias", workspace).CombinedOutput(); err != nil {
+			t.Fatalf("create junction: %v: %s", err, out)
+		}
+	} else if err := os.Symlink(workspace, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	check("alias")
+}
+
+func TestWorkflowJournal_UnknownIdentityStaysInMemory(t *testing.T) {
+	home, workspace := workflowTestHome(t), t.TempDir()
+	script := &workflow.Script{Name: "report", Source: "source"}
+	for _, tc := range []struct {
+		root string
+		args any
+	}{
+		{"", nil},
+		{filepath.Join(workspace, "missing"), nil},
+		{workspace, make(chan int)},
+	} {
+		j, count, persisted := openWorkflowJournal(tc.root, script, tc.args)
+		if persisted || count != 0 {
+			t.Fatalf("unexpected disk cache: persisted=%v, count=%d", persisted, count)
+		}
+		j.Put(0, "local")
+		if got, ok := j.Get(0); !ok || got != "local" {
+			t.Fatalf("in-memory result = %q, %v", got, ok)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".axoncode", "workflows", ".journal")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected journal directory: %v", err)
+	}
+}
+
+func TestWorkflowJournal_IgnoreUnscopedLegacyFile(t *testing.T) {
+	home, workspace := workflowTestHome(t), t.TempDir()
+	script := &workflow.Script{Name: "report", Source: "source"}
+	dir := filepath.Join(home, ".axoncode", "workflows", ".journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argsHash := sha256.Sum256([]byte("null"))
+	scriptHash := sha256.Sum256([]byte(script.Source))
+	legacy := filepath.Join(dir, fmt.Sprintf("report.%x.jsonl", argsHash[:4]))
+	data := fmt.Sprintf(`{"script_hash":"%x"}
+{"seq":0,"result":"unknown workspace"}
+`, scriptHash[:8])
+	if err := os.WriteFile(legacy, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j, count, persisted := openWorkflowJournal(workspace, script, nil)
+	if !persisted || count != 0 {
+		t.Fatalf("new journal: persisted=%v count=%d", persisted, count)
+	}
+	j.Discard()
+	if got, err := os.ReadFile(legacy); err != nil || string(got) != data {
+		t.Fatalf("legacy file changed: %q, %v", got, err)
+	}
+}
+
+func TestWorkflowJournal_RepairTailBeforeAppend(t *testing.T) {
+	workflowTestHome(t)
+	for _, tc := range []struct {
+		name, tail string
+		complete   bool
+	}{
+		{"partial JSON", `{"seq":1,"result":"par`, false},
+		{"missing newline", `{"seq":1,"result":"complete"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			script := &workflow.Script{Name: "report", Source: "source"}
+			open := func() *workflowJournal {
+				t.Helper()
+				j, _, persisted := openWorkflowJournal(workspace, script, nil)
+				if !persisted {
+					t.Fatal("journal not persisted")
+				}
+				return j
+			}
+			j := open()
+			j.Put(0, "first")
+			data, err := os.ReadFile(j.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(j.path, append(data, tc.tail...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			open().Put(2, "new")
+			reloaded := open()
+			if got, ok := reloaded.Get(1); ok != tc.complete || (ok && got != "complete") {
+				t.Fatalf("tail after repair = %q, %v", got, ok)
+			}
+			for seq, want := range map[int]string{0: "first", 2: "new"} {
+				if got, ok := reloaded.Get(seq); !ok || got != want {
+					t.Errorf("Get(%d) = %q, %v", seq, got, ok)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
+	workflowTestHome(t)
+	workspace := t.TempDir()
+	script := &workflow.Script{Name: "j", Source: `export const meta={name:"j"}; export default async function main(){}`}
+	args := map[string]string{"v": "1"}
 
 	// 第一次:新建,写两条结果。
-	j1, cached, _ := loadWorkflowJournal(home, "j", src, args, "")
+	j1, cached, _ := openWorkflowJournal(workspace, script, args)
 	if cached != 0 {
 		t.Fatalf("全新应 cached=0, got %d", cached)
 	}
@@ -29,7 +211,7 @@ func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
 	j1.Put(1, "r1")
 
 	// 重载(模拟下次重跑):应 resume 出 2 条。
-	j2, cached, _ := loadWorkflowJournal(home, "j", src, args, "")
+	j2, cached, _ := openWorkflowJournal(workspace, script, args)
 	if cached != 2 {
 		t.Fatalf("重载应 cached=2, got %d", cached)
 	}
@@ -38,7 +220,8 @@ func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
 	}
 
 	// 脚本变了 → 旧 journal 作废,从头来。
-	j3, cached, _ := loadWorkflowJournal(home, "j", src+"// changed", args, "")
+	script.Source += "// changed"
+	j3, cached, _ := openWorkflowJournal(workspace, script, args)
 	if cached != 0 {
 		t.Fatalf("脚本变更应 cached=0(作废), got %d", cached)
 	}
@@ -48,15 +231,14 @@ func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
 }
 
 func TestWorkflowJournal_InterruptedParallelCanResume(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	workflowTestHome(t)
+	workspace := t.TempDir()
 	script := &workflow.Script{Name: "interrupted-parallel", Source: `export default async function main() {
   const first = await agent("first");
   const second = await parallel([() => agent("second")]);
   return JSON.stringify([first, second[0]]);
 }`}
-	journal, _, persisted := openWorkflowJournal(script, nil, "")
+	journal, _, persisted := openWorkflowJournal(workspace, script, nil)
 	if !persisted {
 		t.Fatal("journal was not persisted")
 	}
@@ -65,11 +247,11 @@ func TestWorkflowJournal_InterruptedParallelCanResume(t *testing.T) {
 	defer cancel()
 	emitText := func(string) { cancel() }
 	emitEvent := func(Event) {}
-	got, err := runWorkflowWithProgress(ctx, ModelConfig{}, AgentMode_Auto, t.TempDir(), "", script, nil, emitText, emitEvent)
+	got, err := runWorkflowWithProgress(ctx, ModelConfig{}, AgentMode_Auto, workspace, "", script, nil, emitText, emitEvent)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %q, %v; want context.Canceled", got, err)
 	}
-	reloaded, count, persisted := openWorkflowJournal(script, nil, "")
+	reloaded, count, persisted := openWorkflowJournal(workspace, script, nil)
 	if !persisted || count != 1 {
 		t.Fatalf("journal after cancellation: persisted=%v, count=%d", persisted, count)
 	}
@@ -90,9 +272,8 @@ func TestWorkflowJournal_InterruptedParallelCanResume(t *testing.T) {
 }
 
 func TestWorkflowJournal_CancelRunningParallelAndResume(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	workflowTestHome(t)
+	workspace := t.TempDir()
 	t.Setenv("AXONCODE_LSP", "off")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -116,11 +297,11 @@ func TestWorkflowJournal_CancelRunningParallelAndResume(t *testing.T) {
   const second = await parallel([() => agent("second")]);
   return JSON.stringify([first, second[0]]);
 }`}
-	got, err := runWorkflowWithProgress(ctx, cfg, AgentMode_Auto, t.TempDir(), "", script, nil, func(string) {}, func(Event) {})
+	got, err := runWorkflowWithProgress(ctx, cfg, AgentMode_Auto, workspace, "", script, nil, func(string) {}, func(Event) {})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %q, %v; want context.Canceled", got, err)
 	}
-	journal, count, persisted := openWorkflowJournal(script, nil, "")
+	journal, count, persisted := openWorkflowJournal(workspace, script, nil)
 	if !persisted || count != 1 {
 		t.Fatalf("journal after cancellation: persisted=%v, count=%d", persisted, count)
 	}
@@ -141,28 +322,27 @@ func TestWorkflowJournal_CancelRunningParallelAndResume(t *testing.T) {
 }
 
 func TestWorkflowJournal_DiscardAndArgsIsolation(t *testing.T) {
-	home := t.TempDir()
-	src := `export const meta={name:"j"};`
+	home, workspace := workflowTestHome(t), t.TempDir()
+	script := &workflow.Script{Name: "j", Source: `export const meta={name:"j"};`}
 
-	jA, _, _ := loadWorkflowJournal(home, "j", src, []byte(`{"a":1}`), "")
+	jA, _, _ := openWorkflowJournal(workspace, script, map[string]int{"a": 1})
 	jA.Put(0, "ra")
-	jB, cached, _ := loadWorkflowJournal(home, "j", src, []byte(`{"a":2}`), "") // 不同 args → 独立 journal
+	_, cached, _ := openWorkflowJournal(workspace, script, map[string]int{"a": 2}) // 不同 args → 独立 journal
 	if cached != 0 {
 		t.Fatalf("不同 args 应独立(cached=0), got %d", cached)
 	}
-	_ = jB
 
 	// Discard 后文件应消失,重载 cached=0。
 	jA.Discard()
 	if _, err := os.Stat(jA.path); !os.IsNotExist(err) {
 		t.Fatalf("Discard 后 journal 文件应被删:%v", err)
 	}
-	jA2, cached, _ := loadWorkflowJournal(home, "j", src, []byte(`{"a":1}`), "")
+	jA2, cached, _ := openWorkflowJournal(workspace, script, map[string]int{"a": 1})
 	if cached != 0 {
 		t.Fatalf("Discard 后重载应 cached=0, got %d", cached)
 	}
-	// journal 应落在 ~/.axoncode/workflows/.journal/ 下
-	if filepath.Dir(jA2.path) != filepath.Join(home, ".axoncode", "workflows", ".journal") {
+	// journal 应落在 ~/.axoncode/workflows/.journal/v2/ 下
+	if filepath.Dir(jA2.path) != filepath.Join(home, ".axoncode", "workflows", ".journal", "v2") {
 		t.Fatalf("journal 路径不对: %s", jA2.path)
 	}
 }

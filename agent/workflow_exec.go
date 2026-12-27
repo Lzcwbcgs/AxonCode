@@ -50,7 +50,7 @@ func StartWorkflow(
 
 		result, err := runWorkflowWithProgress(ctx, models, mode, workspace, skillCatalog, script, args, emitText, emitMsg)
 		if err != nil {
-			// 失败/中断:保留全部 journal(父+子),下次重跑可 resume。
+			// 失败/中断:保留父子步骤，下次重跑可 resume。
 			ch <- StreamErrMsg{Err: fmt.Errorf("workflow %s: %w", script.Name, err)}
 			return
 		}
@@ -77,11 +77,8 @@ func StartWorkflow(
 //
 // 进度文本格式要点(实测 axoncode glamour):单换行会折叠、两空格硬换行无效、`##` 会留标记;
 // 所以阶段用 **bold** 独立段、列表用 `- …`。
-// wfProgress 是嵌套各级共享的运行态,解决两件事:
-//  1. 步骤 overlay:把父 + 所有子 workflow 的 agent 步骤收进同一份 plan,按 phase 分组实时显示
-//     (子步骤归到「子名 / 阶段」组),避免子级单发 PlanCreatedMsg 覆盖父 overlay。
-//  2. resume:登记本次运行涉及的全部 journal(父 + 各子),整体成功时由顶层一并清理;
-//     中途失败/中断则全部保留,下次重跑父 + 已完成的子都能命中缓存。
+// wfProgress 把父子 workflow 的 agent 步骤收进同一份 plan,按 phase 分组实时显示
+// (子步骤归到「子名 / 阶段」组),避免子级单发 PlanCreatedMsg 覆盖父 overlay。
 //
 // 方法自带锁:emitMsg 经 channel 发送本身安全,但 plan/计数会被并发 worker(parallel)与 JS 线程触碰。
 type wfProgress struct {
@@ -93,10 +90,8 @@ type wfProgress struct {
 	aggregate   bool // sticky:agent 数超阈值切「按 phase 聚合」,不回退(避免抖动)
 	phaseOrder  []*wfPhaseAgg
 	phaseByName map[string]*wfPhaseAgg
-	journals    []*workflowJournal // 父 + 各子的 resume journal,顶层成功时统一 Discard
-	childSeq    int                // RunChild 调用计数,给子 journal 加盐区分同名+同 args 的多次嵌套调用
-	declared    []string           // 声明的全部阶段名(meta.phases);随每次 push 发给 UI 作上展示骨架
-	seedKey     map[string]string  // "phase\x00label" → 预置占位项 id;实际 agent 跑起来时据此命中并点亮
+	declared    []string          // 声明的全部阶段名(meta.phases);随每次 push 发给 UI 作上展示骨架
+	seedKey     map[string]string // "phase\x00label" → 预置占位项 id;实际 agent 跑起来时据此命中并点亮
 }
 
 func newWfProgress(emitMsg func(Event)) *wfProgress {
@@ -134,15 +129,6 @@ func (p *wfProgress) seedSkeleton(phases []string, steps []workflow.ExpectedStep
 		p.push()
 		p.mu.Unlock()
 	}
-}
-
-// nextChildSalt 给下一次嵌套调用分配一个稳定的盐(JS 单线程、确定性执行 → 跨次运行序号一致,resume 可用)。
-func (p *wfProgress) nextChildSalt() string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	s := p.childSeq
-	p.childSeq++
-	return fmt.Sprintf("c%d", s)
 }
 
 // getPhase / push 必须持锁调用。
@@ -225,21 +211,6 @@ func (p *wfProgress) finish(id string, failed bool, summary string) {
 	p.push()
 }
 
-func (p *wfProgress) addJournal(j *workflowJournal) {
-	p.mu.Lock()
-	p.journals = append(p.journals, j)
-	p.mu.Unlock()
-}
-
-// discardAll 删除本次运行(父 + 所有子)的全部 journal:整体成功后调用,使下次是全新运行。
-func (p *wfProgress) discardAll() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, j := range p.journals {
-		j.Discard()
-	}
-}
-
 // snapshotText 把最终步骤渲染成固化文本:大工作流按 phase 聚合,小工作流逐项(均含父子全量)。
 func (p *wfProgress) snapshotText() string {
 	p.mu.Lock()
@@ -255,7 +226,7 @@ func (p *wfProgress) snapshotText() string {
 
 // runWorkflowWithProgress 跑一个顶层 workflow:建进度态、加载 resume journal、跑、整体成功则清 journal。
 // 命令路径(StartWorkflow)和工具路径(handleWorkflowTool run)共用,消除两处同构 setup。
-// 返回 main 的最终结果与错误;失败时保留全部 journal(父+子)以便下次 resume。
+// 返回 main 的最终结果与错误;失败时保留父子步骤以便下次 resume。
 func runWorkflowWithProgress(
 	ctx context.Context,
 	models ModelConfig,
@@ -272,25 +243,22 @@ func runWorkflowWithProgress(
 	prog := newWfProgress(emitMsg)
 	prog.seedSkeleton(script.Phases, script.Steps) // 运行前就把全部阶段 + 其下步骤显示成清单,逐步点亮
 
-	// resume:加载磁盘 journal(同名+同 args+同脚本);命中则跳过已完成步骤。登记进 prog,
-	// 嵌套的子 journal 也会登记,整体成功时一并清理。
-	journal, cached, persisted := openWorkflowJournal(script, args, "")
-	prog.addJournal(journal)
+	journal, cached, persisted := openWorkflowJournal(workspace, script, args)
 	if !persisted {
-		emitText("⚠ resume 缓存目录不可写,本次中断后将无法续跑(其余功能不受影响)\n\n")
+		emitText("⚠ 无法持久化 resume 缓存，本次新增进度无法用于下次续跑\n\n")
 	}
 	if cached > 0 {
-		emitText(fmt.Sprintf("↻ resume:复用 %d 个已完成步骤的缓存,只跑剩余\n\n", cached))
+		emitText(fmt.Sprintf("↻ resume:找到 %d 条步骤记录，将复用与本次调用匹配的结果\n\n", cached))
 	}
 
 	result, err := runWorkflowEmitting(ctx, models, mode, workspace, skillCatalog, script, args, journal, prog, emitText, 0)
 	if err != nil {
-		return "", err // 保留全部 journal(父+子),下次重跑可 resume
+		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	prog.discardAll() // 整体成功:清掉父+所有子 journal,下次是全新运行
+	journal.Discard()
 	return result, nil
 }
 
@@ -301,8 +269,8 @@ func runWorkflowEmitting(
 	workspace, skillCatalog string,
 	script *workflow.Script,
 	args any,
-	journal *workflowJournal, // 本级 resume 缓存(已登记进 prog,顶层成功统一清理)
-	prog *wfProgress, // 嵌套各级共享:步骤进度 + journal 登记
+	journal *workflowJournal, // 本级调用在顶层 journal 中的作用域
+	prog *wfProgress, // 嵌套各级共享的步骤进度
 	emitText func(string),
 	depth int, // 嵌套深度;>=1 时禁止再嵌套(限一层)
 ) (string, error) {
@@ -362,6 +330,8 @@ func runWorkflowEmitting(
 		return out, nil
 	})
 
+	// RunChild 由 JS 线程同步调用，序号在同一父脚本的重放中保持稳定。
+	childSeq := 0
 	result, err := workflow.Run(ctx, script, workflow.RunOptions{
 		Args:     args,
 		Executor: exec,
@@ -369,7 +339,6 @@ func runWorkflowEmitting(
 		// 不再把 phase 打成单独文本行 —— 阶段改由步骤 overlay / 最终快照按 Phase 分组体现。
 		OnLog: func(m string) { emitText(fmt.Sprintf("- %s\n", m)) },
 		// 嵌套:workflow(name,args) → 加载并跑子 workflow(限一层)。子步骤进同一 prog(与父混排显示);
-		// 子级自带 journal(按子名+args 单独键),登记进 prog → 嵌套也参与 resume,顶层成功时统一清理。
 		RunChild: func(cctx context.Context, name string, cargs any) (string, error) {
 			if depth >= 1 {
 				return "", fmt.Errorf("workflow 嵌套仅限一层,子 workflow 里不能再调 workflow()")
@@ -378,8 +347,8 @@ func runWorkflowEmitting(
 			if err != nil {
 				return "", err
 			}
-			cj, _, _ := openWorkflowJournal(child, cargs, prog.nextChildSalt())
-			prog.addJournal(cj)
+			cj := journal.child(childSeq, child, cargs)
+			childSeq++
 			return runWorkflowEmitting(cctx, models, mode, workspace, skillCatalog, child, cargs, cj, prog, emitText, depth+1)
 		},
 	})
