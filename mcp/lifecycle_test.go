@@ -25,6 +25,8 @@ func TestManagerLostResponse(t *testing.T) {
 		want              int32
 	}{
 		{"mutation", "{}", 1},
+		{"redirect", "{}", 1},
+		{"missing content", "{}", 1},
 		{"readonly", `{"readOnlyHint":true}`, 2},
 		{"idempotent", `{"idempotentHint":true}`, 2},
 		{"changed hint", `{"readOnlyHint":true}`, 1},
@@ -51,7 +53,14 @@ func TestManagerLostResponse(t *testing.T) {
 					result = fmt.Sprintf(`{"tools":[{"name":"work","annotations":%s}]}`, ann)
 				case "tools/call":
 					if calls.Add(1) == 1 {
-						if tc.name == "rpc error" {
+						switch tc.name {
+						case "redirect":
+							http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+							return
+						case "missing content":
+							fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{}}`, req.ID)
+							return
+						case "rpc error":
 							fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-1,"message":"连接中断"}}`, req.ID)
 							return
 						}
@@ -79,6 +88,9 @@ func TestManagerLostResponse(t *testing.T) {
 				t.Fatal(got.Output)
 			}
 			if tc.name == "rpc error" && strings.Contains(got.Output, "结果未知") {
+				t.Fatal(got.Output)
+			}
+			if tc.name == "redirect" && !strings.Contains(got.Output, "HTTP 307") {
 				t.Fatal(got.Output)
 			}
 			m.Close()
@@ -114,7 +126,10 @@ func TestManagerCancelPending(t *testing.T) {
 			m := NewManager()
 			defer m.Close()
 			cfg := ServerConfig{Name: "test", URL: srv.URL + "/slow"}
-			if err := m.ConnectAsync(cfg); err != nil {
+			connected := make(chan error, 1)
+			if action == "close" {
+				go func() { connected <- m.Connect(cfg) }()
+			} else if err := m.ConnectAsync(cfg); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -135,6 +150,9 @@ func TestManagerCancelPending(t *testing.T) {
 					wg.Go(m.Close)
 				}
 				wg.Wait()
+				if err := <-connected; !errors.Is(err, errClosed) {
+					t.Fatalf("interrupted Connect = %v, want errClosed", err)
+				}
 				if !errors.Is(m.Connect(cfg), errClosed) || !errors.Is(m.ConnectAsync(cfg), errClosed) || !errors.Is(m.Restart(cfg.Name), errClosed) {
 					t.Fatal("manager reopened")
 				}
@@ -243,5 +261,31 @@ func TestManagerCloseInterruptsCallAndPreservesNewTools(t *testing.T) {
 	}
 	if ts := tools.MCPTools(); len(ts) != 1 || ts[0].Name != "mcp__new__work" {
 		t.Fatal("new workspace tools dropped")
+	}
+}
+
+func TestInitializedNotificationRejectsRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Method == "initialize" {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{}}`, req.ID)
+			return
+		}
+		if r.URL.Path != "/" {
+			t.Error("notification was replayed")
+		}
+		http.Redirect(w, r, "/target", http.StatusPermanentRedirect)
+	}))
+	defer srv.Close()
+	c, err := Connect(ServerConfig{URL: srv.URL})
+	if c != nil {
+		c.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "HTTP 308") {
+		t.Fatalf("Connect = %v", err)
 	}
 }

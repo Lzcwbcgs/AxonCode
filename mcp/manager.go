@@ -215,23 +215,33 @@ func (m *Manager) Connect(cfg ServerConfig) error {
 	return run()
 }
 
-func (m *Manager) connect(s *serverConn) error {
-	name := s.cfg.Name
-	m.mu.Lock()
-	current := m.servers[name] == s
-	m.mu.Unlock()
-	if !current {
+// 关闭、删除和替换都使旧连接失效。调用方持有 m.mu。
+func (m *Manager) checkCurrentLocked(s *serverConn) error {
+	if m.closed {
+		return errClosed
+	}
+	if m.servers[s.cfg.Name] != s {
 		return errReplaced
+	}
+	return nil
+}
+
+func (m *Manager) connect(s *serverConn) error {
+	m.mu.Lock()
+	err := m.checkCurrentLocked(s)
+	m.mu.Unlock()
+	if err != nil {
+		return err
 	}
 
 	c, err := newClient(s.cfg)
 	var defs []ToolDef
 	if err == nil {
 		m.mu.Lock()
-		if m.servers[name] != s {
+		if stale := m.checkCurrentLocked(s); stale != nil {
 			m.mu.Unlock()
 			c.Close()
-			return errReplaced
+			return stale
 		}
 		s.client = c
 		m.mu.Unlock()
@@ -247,8 +257,8 @@ func (m *Manager) connect(s *serverConn) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.servers[name] != s {
-		return errReplaced
+	if stale := m.checkCurrentLocked(s); stale != nil {
+		return stale
 	}
 	s.err = err
 	if err != nil {
@@ -310,12 +320,13 @@ func (m *Manager) restart(name string, expected *serverConn) (*serverConn, error
 	case prev == nil:
 		m.mu.Unlock()
 		return nil, fmt.Errorf("无 %q 的 MCP 配置,无法重启", name)
-	case time.Since(prev.lastRestart) < restartCooldown:
-		m.mu.Unlock()
-		return nil, fmt.Errorf("MCP %q 重启冷却中", name)
 	case !prev.ready && prev.err == nil:
 		m.mu.Unlock()
 		return nil, fmt.Errorf("MCP %q 正在连接", name)
+	}
+	if remaining := restartCooldown - time.Since(prev.lastRestart); remaining > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("MCP %q 重启冷却中，还剩 %s", name, remaining.Round(time.Millisecond))
 	}
 	next, run := m.beginLocked(prev.cfg)
 	next.lastRestart = time.Now()
@@ -371,15 +382,6 @@ func (m *Manager) callToolWithRestart(name, tool string, args map[string]any) (s
 	return text, retryErr
 }
 
-func (m *Manager) getClient(name string) (*Client, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s := m.servers[name]; s != nil && s.ready {
-		return s.client, nil
-	}
-	return nil, fmt.Errorf("MCP server %q 未连接", name)
-}
-
 func (m *Manager) Status() []ServerStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -393,14 +395,6 @@ func (m *Manager) Status() []ServerStatus {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
-}
-
-func (m *Manager) refreshTools() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.closed {
-		m.publishLocked()
-	}
 }
 
 // 使用握手阶段已取得的工具清单，状态和工具表在同一临界区更新，不在锁内请求网络。

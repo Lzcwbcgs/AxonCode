@@ -453,7 +453,15 @@ func (h *httpTransport) post(body []byte) (*http.Response, error) {
 	}
 	// 禁止 net/http 根据配置中的 Idempotency-Key 自行重放请求体。
 	req.GetBody = nil
-	return h.client.Do(req)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d: MCP 不跟随重定向，请配置最终服务地址", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func (h *httpTransport) call(method string, params any) (json.RawMessage, error) {
