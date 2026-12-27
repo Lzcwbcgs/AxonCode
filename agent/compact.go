@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"axoncode/tools"
 
@@ -28,37 +29,69 @@ var ErrCompactTooFewTurns = errors.New("对话轮数不足,无需压缩")
 // ErrInvalidSummary 表示模型未返回可替换历史的摘要。不能对原历史做回收或裁切。
 var ErrInvalidSummary = errors.New("压缩摘要无效")
 
-// 只在判定正文时剥离引用和列表标记，保留原摘要的排版。
-var summaryPrefix = regexp.MustCompile(`^(?:>[\s\p{Z}]*|(?:[-+*]|[0-9]+[.)、])(?:[\s\p{Z}]+|$))+`)
+// 每次只取一个前缀，允许引用、标题、强调和编号交错出现。编号必须带分隔符。
+const summaryOrdinal = `(?:[0-9０-９]+|[零〇一二三四五六七八九十百千两]+)`
+
+var summaryPrefix = regexp.MustCompile(`^(?:` +
+	`[\s\p{Z}>*_]+|(?:[-+]|#{1,6})(?:[\s\p{Z}]|$)|` + // Markdown
+	`[（(]` + summaryOrdinal + `[）)]|` + // (1)、（一）
+	summaryOrdinal + `[、)）]|[0-9０-９]+\.)`) // 1、十一、1) 或 1.
+
+// summaryContent 仅用于校验，原文仍用于保存和展示。
+func summaryContent(line string) (content string, heading bool) {
+	for {
+		prefix := summaryPrefix.FindString(line)
+		if prefix == "" {
+			return line, heading
+		}
+		rest := line[len(prefix):]
+		// 允许 1.任务目标，但不能把 3.14 或 1.2.3 的首段当作编号。
+		if strings.HasSuffix(prefix, ".") && len(rest) > 0 {
+			r, _ := utf8.DecodeRuneInString(rest)
+			if unicode.IsDigit(r) {
+				return line, heading
+			}
+		}
+		heading = heading || prefix[0] == '#'
+		line = rest
+	}
+}
 
 // summaryText 去掉两端的空白和标记。保留正文内部的标点，例如 N/A 中的斜杠。
 func summaryText(line string) string {
 	return strings.TrimFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 }
 
+func summaryHasValue(line string) bool {
+	text := summaryText(line)
+	return text != "" && text != "无" && text != "暂无" && !strings.EqualFold(text, "N/A") && !strings.EqualFold(text, "None")
+}
+
 // ValidateSummary 检查摘要是否有正文，同时识别模式行。旧版影子摘要可能只有模式行。
 func ValidateSummary(summary string) (hasMode bool, err error) {
 	hasBody := false
 	for line := range strings.Lines(summary) {
-		line = strings.TrimSpace(line)
-		line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
+		line, heading := summaryContent(strings.TrimSpace(line))
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
 			continue
 		}
 
 		// 模板允许分节标题独占一行，也允许模型把正文直接写在标题后面。
 		label, value, _ := strings.Cut(strings.Replace(line, "：", ":", 1), ":")
+		value, _ = summaryContent(value)
 		switch summaryText(label) {
 		case "最后模式":
-			hasMode = hasMode || summaryText(value) != ""
+			hasMode = hasMode || summaryHasValue(value)
 			continue
 		case "任务目标", "当前进度", "关键决策与取舍", "关键事实与约束", "相关文件", "未决项", "下一步":
-			line = strings.TrimSpace(value)
-			line = strings.TrimPrefix(line, summaryPrefix.FindString(line))
+			line = value
+		case "总结", "摘要":
+			// 仅忽略通用 Markdown 标题，保留其他短标题及标题内正文。
+			if heading {
+				line = value
+			}
 		}
-		// 只过滤独立占位词，不对有效短句设置最小字数。
-		text := summaryText(line)
-		if text != "" && text != "无" && !strings.EqualFold(text, "N/A") {
+		if summaryHasValue(line) {
 			hasBody = true
 		}
 	}
