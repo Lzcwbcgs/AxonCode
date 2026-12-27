@@ -2,7 +2,10 @@ package ocr
 
 import (
 	"fmt"
+	"os"
 	"unsafe"
+
+	ort "github.com/getcharzp/onnxruntime_purego"
 
 	"golang.org/x/sys/windows"
 )
@@ -85,4 +88,22 @@ func verifyMicrosoftSignature(filename *uint16, handle windows.Handle) error {
 		return fmt.Errorf("ONNX Runtime DLL 的 Authenticode 签名者不是 Microsoft Corporation")
 	}
 	return nil
+}
+
+func (ortPackage) checkCache(path string) error {
+	_, err := os.Stat(path)
+	return err
+}
+
+func (pkg ortPackage) extract(archive, dest string) error {
+	return extractFromZip(archive, pkg.member, dest)
+}
+
+func (ortPackage) load(path string, load ortLoader) (*ort.Engine, error) {
+	release, err := verifyORTLibrary(path)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return load(path)
 }

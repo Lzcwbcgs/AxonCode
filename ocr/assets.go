@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,7 +56,7 @@ type ProgressFunc func(name string, current, total int64)
 // EnsureAssets downloads missing or invalid OCR model files and the ONNX Runtime.
 func EnsureAssets(cacheDir string, onProgress ProgressFunc) error {
 	if err := EnsureORT(cacheDir, onProgress); err != nil {
-		return fmt.Errorf("下载 onnxruntime 动态库失败: %w", err)
+		return fmt.Errorf("准备 ONNX Runtime 动态库失败: %w", err)
 	}
 	for _, asset := range ocrAssets {
 		if err := asset.ensure(cacheDir, onProgress); err != nil {
@@ -66,9 +67,10 @@ func EnsureAssets(cacheDir string, onProgress ProgressFunc) error {
 }
 
 func isReady(cacheDir string) bool {
-	if !fileExists(filepath.Join(cacheDir, ortLibName)) {
-		return false
-	}
+	return currentORT.checkCache(filepath.Join(cacheDir, ortLibName)) == nil && modelsReady(cacheDir)
+}
+
+func modelsReady(cacheDir string) bool {
 	for _, asset := range ocrAssets {
 		if err := asset.verify(filepath.Join(cacheDir, asset.name)); err != nil {
 			return false
@@ -123,11 +125,6 @@ func (a ocrAsset) ensure(cacheDir string, onProgress ProgressFunc) error {
 	return nil
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 // downloadClient 给所有 OCR 资源下载共用:
 //   - ResponseHeaderTimeout 8s = 及时报告服务器无响应
 //   - TLSHandshakeTimeout 6s = 防国外 CDN 在国内握手卡死
@@ -172,43 +169,46 @@ func tryDownload(url, destPath, displayName string, onProgress ProgressFunc) err
 	return os.Rename(tmpPath, destPath)
 }
 
-func downloadAndExtractORT(cacheDir string, onProgress ProgressFunc) error {
-	tmp, err := os.CreateTemp("", "ort-*."+ortArchiveFormat)
+// 由目标平台的构建文件固定发行包和库。Windows 使用 Authenticode。
+type ortPackage struct {
+	url, member                  string
+	archiveSHA256, librarySHA256 string
+	librarySize                  int64
+}
+
+func (pkg ortPackage) ensure(cacheDir string, onProgress ProgressFunc) error {
+	dest := filepath.Join(cacheDir, ortLibName)
+	if err := pkg.checkCache(dest); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return err
+	}
+	// 下载和解压均使用同一文件系统上的私有目录，完整验证后才发布到缓存。
+	dir, err := os.MkdirTemp(cacheDir, ".ort-download-")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	tmp.Close()
-	defer os.Remove(tmpPath)
-
-	// ONNX Runtime is executable code. Fetch it from the official release URL.
-	if err := tryDownload(ortDownloadURL, tmpPath, ortLibName, onProgress); err != nil {
+	defer os.RemoveAll(dir)
+	archive := filepath.Join(dir, "archive")
+	if err := tryDownload(pkg.url, archive, ortLibName, onProgress); err != nil {
 		return err
 	}
-
-	dest := filepath.Join(cacheDir, ortLibName)
-	switch ortArchiveFormat {
-	case "tgz":
-		if err := extractFromTgz(tmpPath, ortArchiveLibPath, dest); err != nil {
-			return err
+	tmp := filepath.Join(dir, ortLibName)
+	if err := pkg.extract(archive, tmp); err != nil {
+		return fmt.Errorf("校验或解压 ONNX Runtime %s 失败，请重新下载: %w", filepath.Base(pkg.url), err)
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		if pkg.checkCache(dest) == nil {
+			return nil
 		}
-	case "zip":
-		if err := extractFromZip(tmpPath, ortArchiveLibPath, dest); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("不支持的归档格式: %s", ortArchiveFormat)
+		return fmt.Errorf("保存 ONNX Runtime 动态库失败: %w", err)
 	}
 	return nil
 }
 
-func extractFromTgz(archivePath, target, dest string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+func extractFromTgz(archive io.Reader, target, dest string, size int64) error {
+	gz, err := gzip.NewReader(archive)
 	if err != nil {
 		return err
 	}
@@ -222,10 +222,9 @@ func extractFromTgz(archivePath, target, dest string) error {
 		if err != nil {
 			return err
 		}
-		// 全路径匹配 或 文件名后缀匹配,后者用来兜底版本号略有出入的情形
-		if h.Name == target || strings.HasSuffix(h.Name, "/"+filepath.Base(target)) {
-			if h.Typeflag != tar.TypeReg {
-				continue
+		if strings.TrimPrefix(h.Name, "./") == target && h.Typeflag == tar.TypeReg {
+			if h.Size != size {
+				return fmt.Errorf("ONNX Runtime 归档成员 %s 大小不符，期望 %d 字节，实际 %d", target, size, h.Size)
 			}
 			return publishExtractedLibrary(dest, tr)
 		}
@@ -299,16 +298,9 @@ func (p *progressReader) Read(b []byte) (int, error) {
 // ORTLibName 返回当前平台的 ONNX Runtime 动态库文件名。
 func ORTLibName() string { return ortLibName }
 
-// EnsureORT 只确保 ORT 动态库就位(不碰 OCR 的模型/字典),供只需要跑推理、
-// 不需要 OCR 的调用方使用。已存在则直接返回。
+// EnsureORT 供 OCR 和语义路由共用。仅在缓存缺失时联网。
 func EnsureORT(cacheDir string, onProgress ProgressFunc) error {
-	if fileExists(filepath.Join(cacheDir, ortLibName)) {
-		return nil
-	}
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		return err
-	}
-	return downloadAndExtractORT(cacheDir, onProgress)
+	return currentORT.ensure(cacheDir, onProgress)
 }
 
 // DownloadTo downloads directly from url, without rewriting it through mirrors.

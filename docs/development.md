@@ -11,6 +11,16 @@
 | `config/`、`session/` | 模型配置与会话持久化 |
 | `mcp/`、`skill/`、`workflow/` | MCP、技能与 JavaScript 工作流 |
 
+## ONNX Runtime 完整性与恢复
+
+OCR 和语义路由共用 `~/.axoncode/ocr/` 中的 ONNX Runtime。Linux 和 macOS 首次安装时先核对官方归档的 SHA-256，再按归档内的完整路径提取动态库，核对字节数和 SHA-256 后才发布。复用缓存时无需联网。Windows 加载前仍验证 Microsoft Authenticode 签名。
+
+加载前会再次校验实际交给加载器的副本。Linux 使用密封的内存文件，需要支持 `memfd_create` 并能访问 `/proc/self/fd`。macOS 使用私有临时目录中的只读副本，加载结束后清理。无法创建或校验副本时停止加载。
+
+如果提示缓存校验失败，先检查错误中的路径和读取权限。确认文件损坏或版本不符后，只移除提示中的动态库，联网重试 OCR 或重启 AxonCode 以重新初始化语义路由。无需删除模型和字典。若提示缺少可信摘要，请更新 AxonCode。
+
+升级时在 `ocr/ort_<系统>_<架构>.go` 同步更新下载地址、归档成员路径、归档摘要、库大小和库摘要。先用微软发布页的摘要核对归档，再计算归档内目标库的大小和摘要，不要用本机已有缓存生成可信值。Linux amd64/arm64 与 macOS arm64 使用 [1.24.4 发布包](https://github.com/microsoft/onnxruntime/releases/expanded_assets/v1.24.4)。该版本没有 Intel Mac 包，macOS amd64 使用提供 API 23 的 [1.23.2 发布包](https://github.com/microsoft/onnxruntime/releases/expanded_assets/v1.23.2)。
+
 ## 文件版本与写入冲突
 
 主 Agent 在同一工作区和会话中跨轮保留内存快照。子 Agent 各自独立。重启或切换到其他会话执行后，旧快照不再可用。

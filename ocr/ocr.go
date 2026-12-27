@@ -59,7 +59,7 @@ func New(cacheDir string) *OCR {
 	return &OCR{cacheDir: cacheDir}
 }
 
-// IsReady 检查运行库文件是否存在，以及模型和字典是否通过完整性校验。未就绪时调用方应先 EnsureAssets。
+// IsReady 检查运行库、模型和字典缓存。未就绪时调用方应先 EnsureAssets。
 func (o *OCR) IsReady() bool { return isReady(o.cacheDir) }
 
 // CacheDir 返回缓存目录,外部可据此告知用户首次下载位置。
@@ -163,9 +163,8 @@ func joinText(results []Result, err error) (string, error) {
 
 // load 内部加载逻辑。要求 cacheDir 已含全套资产 (调用前确保 EnsureAssets)。
 func (o *OCR) load() {
-	o.loaded = true
-
-	if !o.IsReady() {
+	// OpenORTEngine 会校验实际加载的库。加载前失败不锁定状态，修复缓存后可重试。
+	if !modelsReady(o.cacheDir) {
 		o.loadErr = fmt.Errorf("OCR 资产未就绪,请先调用 EnsureAssets() 下载到: %s", o.cacheDir)
 		return
 	}
@@ -176,6 +175,8 @@ func (o *OCR) load() {
 		o.loadErr = fmt.Errorf("初始化 onnxruntime 失败 (%s): %w", libPath, err)
 		return
 	}
+	o.loaded = true
+	o.loadErr = nil
 	o.engine = engine
 
 	opts, err := engine.NewSessionOptions()

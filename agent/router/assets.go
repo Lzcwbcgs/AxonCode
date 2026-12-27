@@ -187,7 +187,7 @@ func ensureAssets() (Status, string) {
 		setStatus(StatusDownloading, nil)
 	}
 	if err := ocr.EnsureORT(ortDir, nil); err != nil {
-		setStatus(StatusDownloadFailed, fmt.Errorf("下载或解压 ONNX Runtime 失败: %w", err))
+		setStatus(StatusDownloadFailed, fmt.Errorf("准备 ONNX Runtime 失败: %w", err))
 		return CurrentStatus()
 	}
 	if !assetsReady(dir) {

@@ -2,12 +2,12 @@
 
 package ocr
 
-// ORT 动态库 (libonnxruntime) 各平台不同;
-// 这些常量由 assets.go 的下载器消费,把库摆到 purego 期望的命名位置。
+const ortLibName = "onnxruntime_arm64.dylib"
 
-const (
-	ortLibName        = "onnxruntime_arm64.dylib" // purego DefaultLibraryPath 期望的本地名
-	ortDownloadURL    = "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-osx-arm64-1.24.4.tgz"
-	ortArchiveLibPath = "onnxruntime-osx-arm64-1.24.4/lib/libonnxruntime.1.24.4.dylib"
-	ortArchiveFormat  = "tgz"
-)
+var currentORT = ortPackage{
+	url:           "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-osx-arm64-1.24.4.tgz",
+	member:        "onnxruntime-osx-arm64-1.24.4/lib/libonnxruntime.1.24.4.dylib",
+	archiveSHA256: "93787795f47e1eee369182e43ed51b9e5da0878ab0346aecf4258979b8bba989",
+	librarySHA256: "872533f130f1839a5bc01788ddb4f75c83a189763441ba1178788ed965449289",
+	librarySize:   35418600,
+}
