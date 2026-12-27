@@ -1,11 +1,21 @@
 package mcp
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func (m *Manager) getClient(name string) (*Client, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.servers[name]; s != nil && s.ready {
+		return s.client, nil
+	}
+	return nil, fmt.Errorf("MCP server %q 未连接", name)
+}
 
 // Restart 应该 kill 老 client 并重建,工具仍能正常调。
 func TestManager_RestartReconnects(t *testing.T) {
@@ -62,7 +72,7 @@ func TestManager_RestartCooldownPreventsThrash(t *testing.T) {
 	if err == nil {
 		t.Fatal("冷却期内 Restart 应该被拒,实际返回 nil")
 	}
-	if !strings.Contains(err.Error(), "冷却中") {
+	if !strings.Contains(err.Error(), "冷却中，还剩 ") {
 		t.Errorf("错误信息应明示冷却,got: %v", err)
 	}
 	// 等过冷却,应该又能 Restart
@@ -98,7 +108,7 @@ func TestManager_CallToolAutoRestartsOnDeadConnection(t *testing.T) {
 	// 模拟 sendPayload 写超时触发的强制 close:手动 close 现有 client,
 	// 但不从 m.clients 移除(精确还原超时后状态:transport 死了但 map 里还在)。
 	c, _ := m.getClient("fake")
-	c.Close() // 现在调 CallTool 会拿到"MCP 连接已关闭",触发 looksLikeDeadConnection
+	c.Close() // 调用前已经关闭，可确定请求尚未发送。
 
 	out, err := m.callToolWithRestart("fake", "echo", map[string]any{"text": "auto-recovered"})
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +28,10 @@ const requestTimeout = 30 * time.Second
 
 // ToolDef 是 MCP server 通过 tools/list 返回的一个工具定义。
 type ToolDef struct {
+	Annotations struct {
+		ReadOnly   bool `json:"readOnlyHint"`
+		Idempotent bool `json:"idempotentHint"`
+	} `json:"annotations"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
@@ -68,11 +73,28 @@ type transport interface {
 
 // Client 是一个 MCP server 连接(传输无关)。
 type Client struct {
-	t transport
+	t         transport
+	closeOnce sync.Once
 }
+
+// 仅在请求尚未交给传输层时使用。入队后即使写超时也无法证明对端未执行。
+var errNotSent = errors.New("MCP 连接已关闭，请求未发送")
+var errUnknown = errors.New("MCP 执行结果未知，请先核对服务端执行情况，勿直接重复操作")
 
 // Connect 按配置选传输(URL 非空走 http,否则 stdio),建立连接并完成 MCP 握手。
 func Connect(cfg ServerConfig) (*Client, error) {
+	c, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.initialize(); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func newClient(cfg ServerConfig) (*Client, error) {
 	var t transport
 	var err error
 	if cfg.URL != "" {
@@ -83,21 +105,20 @@ func Connect(cfg ServerConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{t: t}
+	return &Client{t: t}, nil
+}
+
+func (c *Client) initialize() error {
+	t := c.t
 	initParams := map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "axoncode", "version": "1"},
 	}
 	if _, err := t.call("initialize", initParams); err != nil {
-		c.Close()
-		return nil, fmt.Errorf("MCP 握手失败: %w", err)
+		return fmt.Errorf("MCP 握手失败: %w", err)
 	}
-	if err := t.notify("notifications/initialized", nil); err != nil {
-		c.Close()
-		return nil, err
-	}
-	return c, nil
+	return t.notify("notifications/initialized", nil)
 }
 
 // ListTools 拉取 server 暴露的工具清单。
@@ -122,7 +143,11 @@ func (c *Client) CallTool(tool string, args map[string]any) (string, error) {
 	}
 	raw, err := c.t.call("tools/call", map[string]any{"name": tool, "arguments": args})
 	if err != nil {
-		return "", err
+		var rpc *rpcError
+		if errors.Is(err, errNotSent) || errors.As(err, &rpc) {
+			return "", err
+		}
+		return "", fmt.Errorf("%w: %w", errUnknown, err)
 	}
 	var out struct {
 		Content []struct {
@@ -132,7 +157,10 @@ func (c *Client) CallTool(tool string, args map[string]any) (string, error) {
 		IsError bool `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errUnknown, err)
+	}
+	if out.Content == nil && !out.IsError {
+		return "", fmt.Errorf("%w: 工具响应缺少 content", errUnknown)
 	}
 	var sb []byte
 	for _, part := range out.Content {
@@ -153,7 +181,7 @@ func (c *Client) CallTool(tool string, args map[string]any) (string, error) {
 // Close 关闭连接。
 func (c *Client) Close() {
 	if c.t != nil {
-		c.t.close()
+		c.closeOnce.Do(c.t.close)
 	}
 }
 
@@ -168,9 +196,10 @@ type writeReq struct {
 }
 
 type stdioTransport struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	enc   *json.Encoder
+	closeOnce sync.Once
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	enc       *json.Encoder
 
 	mu      sync.Mutex
 	nextID  int64
@@ -198,6 +227,7 @@ func newStdioTransport(command string, args []string, env map[string]string) (*s
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
 	cmd.Stderr = nil
@@ -233,6 +263,12 @@ func (t *stdioTransport) writerLoop() {
 		case <-t.stopCh:
 			return
 		case req := <-t.writeCh:
+			// 队列和停止信号可能同时就绪，关闭后不再发出排队的操作。
+			select {
+			case <-t.stopCh:
+				return
+			default:
+			}
 			req.done <- t.enc.Encode(req.payload)
 		}
 	}
@@ -248,7 +284,7 @@ func (t *stdioTransport) sendPayload(payload any) error {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return fmt.Errorf("MCP 连接已关闭")
+		return errNotSent
 	}
 	t.mu.Unlock()
 
@@ -259,10 +295,10 @@ func (t *stdioTransport) sendPayload(payload any) error {
 	select {
 	case t.writeCh <- req:
 	case <-t.stopCh:
-		return fmt.Errorf("MCP 连接已关闭")
+		return errNotSent
 	case <-time.After(writeTimeout):
 		go t.close()
-		return fmt.Errorf("MCP 写入队列阻塞超时(%s),server 可能死锁,连接已断开", writeTimeout)
+		return fmt.Errorf("%w: 写入队列阻塞超时(%s)", errNotSent, writeTimeout)
 	}
 
 	// 段 2:等 enc.Encode 完成
@@ -283,7 +319,7 @@ func (t *stdioTransport) call(method string, params any) (json.RawMessage, error
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return nil, fmt.Errorf("MCP 连接已关闭")
+		return nil, errNotSent
 	}
 	t.nextID++
 	id := t.nextID
@@ -328,23 +364,20 @@ func (t *stdioTransport) notify(method string, params any) error {
 }
 
 func (t *stdioTransport) close() {
-	t.mu.Lock()
-	if t.closed {
+	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		for _, ch := range t.pending {
+			close(ch)
+		}
+		t.pending = nil
 		t.mu.Unlock()
-		return
-	}
-	t.closed = true
-	for _, ch := range t.pending {
-		close(ch)
-	}
-	t.pending = nil
-	t.mu.Unlock()
-	close(t.stopCh)     // 通知 writerLoop 退出 + 唤醒所有阻塞在 sendPayload 上的调用方
-	_ = t.stdin.Close() // 关 stdin 让 writerLoop 卡在的 enc.Encode 返回 EPIPE,goroutine 不漏
-	if t.cmd.Process != nil {
+		close(t.stopCh) // 通知 writerLoop 退出 + 唤醒所有阻塞在 sendPayload 上的调用方
+		// 先结束子进程，避免关闭管道时等待阻塞中的写入。
 		_ = t.cmd.Process.Kill()
-	}
-	_ = t.cmd.Wait()
+		_ = t.stdin.Close()
+		_ = t.cmd.Wait()
+	})
 }
 
 func (t *stdioTransport) readLoop(stdout io.Reader) {
@@ -375,6 +408,8 @@ func (t *stdioTransport) readLoop(stdout io.Reader) {
 // ============ http transport(Streamable HTTP)============
 
 type httpTransport struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
 	url     string
 	headers map[string]string
 	client  *http.Client
@@ -385,11 +420,23 @@ type httpTransport struct {
 }
 
 func newHTTPTransport(url string, headers map[string]string) *httpTransport {
-	return &httpTransport{url: url, headers: headers, client: &http.Client{Timeout: requestTimeout}}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &http.Client{
+		Timeout: requestTimeout,
+		// 307/308 可能自动重发已提交的 POST。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		client.Transport = base.Clone()
+	}
+	return &httpTransport{url: url, headers: headers, client: client, ctx: ctx, cancel: cancel}
 }
 
 func (h *httpTransport) post(body []byte) (*http.Response, error) {
-	req, err := http.NewRequest("POST", h.url, bytes.NewReader(body))
+	if h.ctx.Err() != nil {
+		return nil, errNotSent
+	}
+	req, err := http.NewRequestWithContext(h.ctx, "POST", h.url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +451,17 @@ func (h *httpTransport) post(body []byte) (*http.Response, error) {
 	for k, v := range h.headers {
 		req.Header.Set(k, v)
 	}
-	return h.client.Do(req)
+	// 禁止 net/http 根据配置中的 Idempotency-Key 自行重放请求体。
+	req.GetBody = nil
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d: MCP 不跟随重定向，请配置最终服务地址", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func (h *httpTransport) call(method string, params any) (json.RawMessage, error) {
@@ -412,7 +469,10 @@ func (h *httpTransport) call(method string, params any) (json.RawMessage, error)
 	h.nextID++
 	id := h.nextID
 	h.mu.Unlock()
-	body, _ := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	if err != nil {
+		return nil, err
+	}
 	resp, err := h.post(body)
 	if err != nil {
 		return nil, err
@@ -434,6 +494,9 @@ func (h *httpTransport) call(method string, params any) (json.RawMessage, error)
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		return nil, err
 	}
+	if r.ID == nil || *r.ID != id {
+		return nil, fmt.Errorf("MCP 响应 ID 不匹配")
+	}
 	if r.Error != nil {
 		return nil, r.Error
 	}
@@ -450,7 +513,12 @@ func (h *httpTransport) notify(method string, params any) error {
 	return nil
 }
 
-func (h *httpTransport) close() {}
+func (h *httpTransport) close() {
+	h.cancel()
+	if h.client.Transport != nil {
+		h.client.CloseIdleConnections()
+	}
+}
 
 // readSSEResponse 从 SSE 流里找出 id 匹配的 JSON-RPC 响应(data: 行)。
 func readSSEResponse(r io.Reader, id int64) (json.RawMessage, error) {

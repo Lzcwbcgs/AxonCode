@@ -2,11 +2,11 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -133,237 +133,275 @@ type ServerStatus struct {
 // var 而非 const:测试可调小到 100ms 量级。
 var restartCooldown = 5 * time.Second
 
-// Manager 管理所有已连接的 MCP server,并把它们的工具汇成 []tools.Tool 注入给 LLM。
+// 每次连接独占一个实例。仅当前实例能发布状态、工具或发起自动重连。
+type serverConn struct {
+	cfg         ServerConfig
+	client      *Client // 握手前即登记，Disconnect 和 Close 可中止阻塞的请求
+	ready       bool
+	err         error
+	defs        []ToolDef
+	lastRestart time.Time
+}
+
 type Manager struct {
-	mu      sync.Mutex
-	clients map[string]*Client
-	status  map[string]ServerStatus
-	// configs 保存每个 server 的原始配置,用于 sendPayload 写超时触发自动 close 后,
-	// 下次调用能基于同一份配置 Restart 起新连接。
-	configs map[string]ServerConfig
-	// lastRestart 记录每个 server 上次重启时间戳,用于冷却防雪崩。
-	lastRestart map[string]time.Time
-	// refreshMu 串行化 refreshTools;独立于 m.mu,不阻塞 getClient 等操作。
-	refreshMu sync.Mutex
+	mu        sync.Mutex
+	servers   map[string]*serverConn
+	closed    bool
+	workers   sync.WaitGroup
+	closeOnce sync.Once
+	unpublish func()
 }
 
-// NewManager 新建管理器(尚未连接)。
+var errClosed = errors.New("MCP 管理器已关闭")
+var errReplaced = errors.New("MCP 连接已移除或替换")
+
 func NewManager() *Manager {
-	return &Manager{
-		clients:     map[string]*Client{},
-		status:      map[string]ServerStatus{},
-		configs:     map[string]ServerConfig{},
-		lastRestart: map[string]time.Time{},
+	return &Manager{servers: make(map[string]*serverConn)}
+}
+
+// 先在锁内登记，再启动后台任务。即使 goroutine 尚未调度，删除也能使它失效。
+func (m *Manager) beginLocked(cfg ServerConfig) (*serverConn, func() error) {
+	var old *Client
+	if prev := m.servers[cfg.Name]; prev != nil {
+		old = prev.client
+	}
+	s := &serverConn{cfg: cfg}
+	m.servers[cfg.Name] = s
+	m.workers.Add(1)
+	if old != nil {
+		m.publishLocked()
+	}
+	return s, func() error {
+		defer m.workers.Done()
+		if old != nil {
+			old.Close()
+		}
+		return m.connect(s)
 	}
 }
 
-// ConnectAll 后台连接配置里的所有 server,连完刷新注入给 LLM 的工具集。
-// 不阻塞调用方;每个 server 独立连接,失败只记状态、不影响其它。
 func (m *Manager) ConnectAll() {
-	servers, err := LoadConfig()
-	if err != nil || len(servers) == 0 {
-		return
-	}
-	go func() {
-		var wg sync.WaitGroup
-		for _, s := range servers {
-			wg.Add(1)
-			go func(s ServerConfig) {
-				defer wg.Done()
-				m.connectOne(s)
-			}(s)
-		}
-		wg.Wait()
-		m.refreshTools()
-	}()
-}
-
-// Connect 连接单个 server 并立即刷新工具集(供 mcp-add 之后即时生效)。
-func (m *Manager) Connect(s ServerConfig) error {
-	err := m.connectOne(s)
-	m.refreshTools()
-	return err
-}
-
-// Disconnect 断开并移除一个 server,刷新工具集(供 mcp-delete 用)。
-// 同时清理 configs / lastRestart —— mcp-delete 后不应再自动重启。
-func (m *Manager) Disconnect(name string) {
-	m.mu.Lock()
-	if c := m.clients[name]; c != nil {
-		c.Close()
-		delete(m.clients, name)
-	}
-	delete(m.status, name)
-	delete(m.configs, name)
-	delete(m.lastRestart, name)
-	m.mu.Unlock()
-	m.refreshTools()
-}
-
-// Restart 杀掉旧连接(若存在)然后用保存的 ServerConfig 重连。
-// 触发场景:sendPayload 检测到写阻塞强制 close 后,callToolWithRestart 发现连接已死会调它。
-// 带 restartCooldown 防抖 —— 上次重启 < 冷却时间则直接返错,不真重启。
-// 不刷新 LLM 的工具集(工具列表大概率不变,refreshTools 较重)。
-func (m *Manager) Restart(name string) error {
-	m.mu.Lock()
-	cfg, ok := m.configs[name]
-	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("无 %q 的 MCP 配置,无法重启(可能从未连接过或已被 mcp-delete)", name)
-	}
-	if last, has := m.lastRestart[name]; has && time.Since(last) < restartCooldown {
-		m.mu.Unlock()
-		return fmt.Errorf("MCP %q 刚刚才重启过(冷却中,剩 %s),本次不再重试", name, restartCooldown-time.Since(last))
-	}
-	m.lastRestart[name] = time.Now()
-	if c := m.clients[name]; c != nil {
-		c.Close()
-		delete(m.clients, name)
-	}
-	m.mu.Unlock()
-	// 注意:这里不 hold m.mu —— connectOne 内部会自己加锁。
-	return m.connectOne(cfg)
-}
-
-// callToolWithRestart 走 m.clients 拿当前 client 调工具,**遇"连接已死"类错误会自动重启 + 重试一次**。
-// Executor 闭包不再直接 capture *Client,改 capture serverName + manager,从而能在重启后引用新 client。
-func (m *Manager) callToolWithRestart(serverName, toolName string, args map[string]any) (string, error) {
-	c, err := m.getClient(serverName)
-	if err == nil {
-		text, callErr := c.CallTool(toolName, args)
-		if callErr == nil {
-			return text, nil
-		}
-		if !looksLikeDeadConnection(callErr) {
-			return text, callErr // 不是连接死,正常透传(可能是工具自己报错)
-		}
-		err = callErr // 进入下面的重启 + 重试流程
-	}
-	// 走到这里:client 没了(已 close) 或 调用返回连接死类错误。
-	if rErr := m.Restart(serverName); rErr != nil {
-		return "", fmt.Errorf("MCP 调用失败,自动重启也失败: %v / 重启错误: %v", err, rErr)
-	}
-	c2, err2 := m.getClient(serverName)
-	if err2 != nil {
-		return "", fmt.Errorf("重启后仍找不到 client: %v", err2)
-	}
-	text, err2 := c2.CallTool(toolName, args)
-	if err2 != nil {
-		return text, fmt.Errorf("已自动重启 MCP server %q,但重试调用仍失败: %v", serverName, err2)
-	}
-	return text, nil
-}
-
-// getClient 从 m.clients 拿当前 client。client 缺失返错(可能因 sendPayload 写超时已 close 但未从 map 移除)。
-func (m *Manager) getClient(name string) (*Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.clients[name]
-	if !ok || c == nil {
-		return nil, fmt.Errorf("MCP server %q 未连接", name)
+	if m.closed {
+		return
 	}
-	return c, nil
+	servers, _ := LoadConfig()
+	for _, cfg := range servers {
+		_, run := m.beginLocked(cfg)
+		go run()
+	}
 }
 
-// looksLikeDeadConnection 判断错误是否表示连接已经死透,要走重启路径。
-// 当前覆盖 sendPayload 触发的几种"已断开"措辞,以及 readLoop 关闭时的"连接中断"。
-func looksLikeDeadConnection(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "已关闭") ||
-		strings.Contains(msg, "已断开") ||
-		strings.Contains(msg, "连接中断")
-}
-
-func (m *Manager) connectOne(s ServerConfig) error {
-	c, err := Connect(s)
-	if err != nil {
-		m.mu.Lock()
-		m.status[s.Name] = ServerStatus{Name: s.Name, Connected: false, Err: err.Error()}
-		// 失败也要存 config —— Restart 才能复用这份配置
-		m.configs[s.Name] = s
-		m.mu.Unlock()
-		return err
-	}
-	defs, err := c.ListTools()
-	if err != nil {
-		c.Close()
-		m.mu.Lock()
-		m.status[s.Name] = ServerStatus{Name: s.Name, Connected: false, Err: "tools/list 失败: " + err.Error()}
-		m.configs[s.Name] = s
-		m.mu.Unlock()
-		return err
-	}
+func (m *Manager) ConnectAsync(cfg ServerConfig) error {
 	m.mu.Lock()
-	if old := m.clients[s.Name]; old != nil {
-		old.Close()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errClosed
 	}
-	m.clients[s.Name] = c
-	m.status[s.Name] = ServerStatus{Name: s.Name, Connected: true, ToolCount: len(defs)}
-	m.configs[s.Name] = s
-	m.mu.Unlock()
+	_, run := m.beginLocked(cfg)
+	go run()
 	return nil
 }
 
-// Status 返回所有 server 的状态快照(已连接的 + 配置里连接失败的)。
+func (m *Manager) Connect(cfg ServerConfig) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errClosed
+	}
+	_, run := m.beginLocked(cfg)
+	m.mu.Unlock()
+	return run()
+}
+
+// 关闭、删除和替换都使旧连接失效。调用方持有 m.mu。
+func (m *Manager) checkCurrentLocked(s *serverConn) error {
+	if m.closed {
+		return errClosed
+	}
+	if m.servers[s.cfg.Name] != s {
+		return errReplaced
+	}
+	return nil
+}
+
+func (m *Manager) connect(s *serverConn) error {
+	m.mu.Lock()
+	err := m.checkCurrentLocked(s)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	c, err := newClient(s.cfg)
+	var defs []ToolDef
+	if err == nil {
+		m.mu.Lock()
+		if stale := m.checkCurrentLocked(s); stale != nil {
+			m.mu.Unlock()
+			c.Close()
+			return stale
+		}
+		s.client = c
+		m.mu.Unlock()
+		if err = c.initialize(); err == nil {
+			defs, err = c.ListTools()
+			if err != nil {
+				err = fmt.Errorf("tools/list 失败: %w", err)
+			}
+		}
+		if err != nil {
+			c.Close()
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if stale := m.checkCurrentLocked(s); stale != nil {
+		return stale
+	}
+	s.err = err
+	if err != nil {
+		s.client = nil
+		return err
+	}
+	s.defs = defs
+	s.ready = true
+	m.publishLocked()
+	return nil
+}
+
+func (m *Manager) Disconnect(name string) {
+	m.mu.Lock()
+	s := m.servers[name]
+	if s != nil {
+		delete(m.servers, name)
+		m.publishLocked()
+	}
+	m.mu.Unlock()
+	if s != nil && s.client != nil {
+		s.client.Close()
+	}
+}
+
+// Close 先撤销发布和连接资格，再在锁外中断握手、调用和进程，等待后台连接退出。
+func (m *Manager) Close() {
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		servers := m.servers
+		m.servers = nil
+		m.publishLocked()
+		m.mu.Unlock()
+		for _, s := range servers {
+			if s.client != nil {
+				s.client.Close()
+			}
+		}
+		m.workers.Wait()
+	})
+}
+
+func (m *Manager) Restart(name string) error {
+	_, err := m.restart(name, nil)
+	return err
+}
+
+func (m *Manager) restart(name string, expected *serverConn) (*serverConn, error) {
+	m.mu.Lock()
+	prev := m.servers[name]
+	switch {
+	case m.closed:
+		m.mu.Unlock()
+		return nil, errClosed
+	case expected != nil && prev != expected:
+		m.mu.Unlock()
+		return nil, errReplaced
+	case prev == nil:
+		m.mu.Unlock()
+		return nil, fmt.Errorf("无 %q 的 MCP 配置,无法重启", name)
+	case !prev.ready && prev.err == nil:
+		m.mu.Unlock()
+		return nil, fmt.Errorf("MCP %q 正在连接", name)
+	}
+	if remaining := restartCooldown - time.Since(prev.lastRestart); remaining > 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("MCP %q 重启冷却中，还剩 %s", name, remaining.Round(time.Millisecond))
+	}
+	next, run := m.beginLocked(prev.cfg)
+	next.lastRestart = time.Now()
+	m.mu.Unlock()
+	return next, run()
+}
+
+func (s *serverConn) retryable(name string) bool {
+	for _, d := range s.defs {
+		if d.Name == name {
+			return d.Annotations.ReadOnly || d.Annotations.Idempotent
+		}
+	}
+	return false
+}
+
+// 只在确定尚未发送，或重连前后都明确声明可重复执行时，允许再发一次。
+// RPC / 工具业务错误原样返回，绝不根据错误文案猜测连接状态。
+func (m *Manager) callToolWithRestart(name, tool string, args map[string]any) (string, error) {
+	m.mu.Lock()
+	s := m.servers[name]
+	if m.closed {
+		m.mu.Unlock()
+		return "", errClosed
+	}
+	if s == nil || !s.ready && s.err == nil {
+		m.mu.Unlock()
+		return "", fmt.Errorf("MCP server %q 未连接", name)
+	}
+	m.mu.Unlock()
+	var callErr error
+	if s.ready {
+		text, err := s.client.CallTool(tool, args)
+		if !errors.Is(err, errNotSent) && !errors.Is(err, errUnknown) {
+			return text, err
+		}
+		if errors.Is(err, errUnknown) && !s.retryable(tool) {
+			return text, err
+		}
+		callErr = err
+	}
+	next, err := m.restart(name, s)
+	if err != nil {
+		return "", errors.Join(callErr, err)
+	}
+	if errors.Is(callErr, errUnknown) && !next.retryable(tool) {
+		return "", callErr
+	}
+	text, retryErr := next.client.CallTool(tool, args)
+	if retryErr != nil && errors.Is(callErr, errUnknown) {
+		return text, errors.Join(callErr, retryErr)
+	}
+	return text, retryErr
+}
+
 func (m *Manager) Status() []ServerStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]ServerStatus, 0, len(m.status))
-	for _, st := range m.status {
+	out := make([]ServerStatus, 0, len(m.servers))
+	for name, s := range m.servers {
+		st := ServerStatus{Name: name, Connected: s.ready, ToolCount: len(s.defs)}
+		if s.err != nil {
+			st.Err = s.err.Error()
+		}
 		out = append(out, st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
-// refreshTools 把所有已连接 server 的工具汇成 []tools.Tool 注入 tools 包。
-// 工具名 mcp__<server>__<tool>,Executor 闭包转发到对应 client。
-func (m *Manager) refreshTools() {
-	// refreshMu 串行化并发 refresh;独立于 m.mu,不阻塞 getClient 等操作。
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
-
-	// 快照 client 指针后立即释放 m.mu;ListTools 是阻塞网络调用,不应持 m.mu。
-	m.mu.Lock()
-	snapshot := make(map[string]*Client, len(m.clients))
-	for name, c := range m.clients {
-		snapshot[name] = c
-	}
-	m.mu.Unlock()
-
-	type entry struct {
-		client *Client
-		server string
-		defs   []ToolDef
-	}
-	var entries []entry
-	for name, c := range snapshot {
-		defs, err := c.ListTools()
-		if err != nil {
-			continue
-		}
-		entries = append(entries, entry{c, name, defs})
-	}
-
-	// 发布前重新校验:snapshot 中的 client 可能已被 Disconnect 移除。
-	// 只发布仍在 m.clients 中且指针未变的 entry。
-	m.mu.Lock()
-	current := make(map[string]*Client, len(m.clients))
-	for name, c := range m.clients {
-		current[name] = c
-	}
-	m.mu.Unlock()
-
+// 使用握手阶段已取得的工具清单，状态和工具表在同一临界区更新，不在锁内请求网络。
+func (m *Manager) publishLocked() {
 	var out []tools.Tool
-	for _, e := range entries {
-		if current[e.server] != e.client {
-			continue
-		}
-		for _, d := range e.defs {
-			server := e.server
+	for server, s := range m.servers {
+		for _, d := range s.defs {
 			toolName := d.Name
 			params := schemaToToolParam(d.InputSchema)
 			out = append(out, tools.Tool{
@@ -372,8 +410,6 @@ func (m *Manager) refreshTools() {
 				Parameters:  params,
 				Operation:   tools.Mutation, // MCP 工具行为未知,保守当作可写(review 模式会拦)
 				Executor: func(args map[string]any) tools.ToolResult {
-					// 走 manager 而非直接持 client —— 这样写超时强制 close 后,
-					// callToolWithRestart 能自动重启 + 重试,且新 client 会被引用到。
 					text, err := m.callToolWithRestart(server, toolName, args)
 					if err != nil {
 						if text != "" {
@@ -386,7 +422,12 @@ func (m *Manager) refreshTools() {
 			})
 		}
 	}
-	tools.SetMCPTools(out)
+	if len(out) > 0 {
+		m.unpublish = tools.SetMCPTools(out)
+	} else if m.unpublish != nil {
+		m.unpublish()
+		m.unpublish = nil
+	}
 }
 
 // schemaToToolParam 把 MCP 的 JSON Schema(inputSchema)转成 axoncode 的 ToolParam。
