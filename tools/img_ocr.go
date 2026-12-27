@@ -36,7 +36,7 @@ func ImgOCR(args map[string]any) ToolResult {
 	if !engine.IsReady() {
 		if err := engine.EnsureAssets(nil); err != nil {
 			return ToolResult{
-				Output:  fmt.Sprintf("OCR 资产下载失败: %v\n缓存目录: %s", err, engine.CacheDir()),
+				Output:  fmt.Sprintf("OCR 资产准备失败: %v\n缓存目录: %s", err, engine.CacheDir()),
 				Success: false,
 			}
 		}

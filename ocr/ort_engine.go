@@ -12,11 +12,8 @@ func OpenORTEngine(path string) (*ort.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	release, err := verifyORTLibrary(path)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	engine, err := ort.NewEngine(path)
+	engine, err := currentORT.load(path, ort.NewEngine)
 	return engine, describeORTLoadError(err)
 }
+
+type ortLoader func(string) (*ort.Engine, error)
