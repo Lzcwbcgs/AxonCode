@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 )
@@ -22,6 +23,38 @@ func sandboxWorkspace() string {
 		return ws.path
 	}
 	return ""
+}
+
+// CanonicalWorkspace 返回已存在工作区的物理绝对路径，供按工作区隔离的缓存使用。
+// 与文件工具共用路径解析，Windows 下也能识别目录联接和短路径。
+func CanonicalWorkspace(dir string) (string, error) {
+	if dir == "" {
+		return "", fmt.Errorf("工作区为空")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	path, err := physicalExistingPath(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("工作区不是目录: %s", dir)
+	}
+	// macOS 的 EvalSymlinks 可能保留传入的大小写。同一系统上也可能挂载
+	// 区分大小写的卷，只在两种拼写确实指向同一目录时采用小写键。
+	if runtime.GOOS == "darwin" {
+		folded := strings.ToLower(path)
+		if other, err := os.Stat(folded); err == nil && os.SameFile(info, other) {
+			return folded, nil
+		}
+	}
+	return path, nil
 }
 
 // SetSandboxWorkspace configures both the command sandbox and host file tools.

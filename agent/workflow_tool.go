@@ -86,7 +86,7 @@ func handleWorkflowTool(
 		args := parseWorkflowToolArgs(in.Args)
 		result, rerr := runWorkflowWithProgress(ctx, models, mode, workspace, skillCatalog, script, args, emitText, emitMsg)
 		if rerr != nil {
-			return tools.ToolResult{Output: "运行失败: " + rerr.Error() + "(已保存进度,下次运行可 resume)", Success: false}
+			return tools.ToolResult{Output: "运行失败: " + rerr.Error() + "（在同一工作区重试时会复用已保存的进度）", Success: false}
 		}
 		emitText(fmt.Sprintf("\n\n**✓ workflow %s 完成**\n", script.Name))
 		return tools.ToolResult{

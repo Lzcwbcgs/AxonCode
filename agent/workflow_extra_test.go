@@ -1,6 +1,10 @@
 package agent
 
-import "testing"
+import (
+	"testing"
+
+	"axoncode/workflow"
+)
 
 func TestExtractJSONBlock_BalancedAmongProse(t *testing.T) {
 	cases := []struct{ in, want string }{
@@ -20,18 +24,35 @@ func TestExtractJSONBlock_BalancedAmongProse(t *testing.T) {
 	}
 }
 
-func TestWorkflowJournal_SaltIsolatesNestedCalls(t *testing.T) {
-	home := t.TempDir()
-	src := `export const meta={name:"child"};`
-	args := []byte(`{"x":1}`)
-	// 同名+同 args,但不同 salt(模拟父里两次嵌套调用同一子 workflow)→ 各自独立 journal。
-	a, _, _ := loadWorkflowJournal(home, "child", src, args, "c0")
-	a.Put(0, "from-first")
-	b, cached, _ := loadWorkflowJournal(home, "child", src, args, "c1")
-	if cached != 0 {
-		t.Fatalf("不同 salt 应独立(cached=0),却命中了 %d 条缓存", cached)
+func TestWorkflowJournal_NestedScopes(t *testing.T) {
+	workflowTestHome(t)
+	workspace := t.TempDir()
+	parent := &workflow.Script{Name: "parent", Source: "parent source"}
+	child := &workflow.Script{Name: "child", Source: "child source"}
+	j, _, _ := openWorkflowJournal(workspace, parent, "one")
+	j.child(0, child, "x").Put(0, "from-first")
+
+	j, _, _ = openWorkflowJournal(workspace, parent, "one")
+	if got, ok := j.child(0, child, "x").Get(0); !ok || got != "from-first" {
+		t.Fatalf("same nested call = %q, %v", got, ok)
 	}
-	if _, ok := b.Get(0); ok {
-		t.Fatal("第二次嵌套调用不应命中第一次的缓存")
+	otherArgs, _, _ := openWorkflowJournal(workspace, parent, "two")
+	otherParent, _, _ := openWorkflowJournal(workspace, &workflow.Script{Name: "other", Source: parent.Source}, "one")
+	for name, other := range map[string]*workflowJournal{
+		"top level":    j,
+		"second call":  j.child(1, child, "x"),
+		"child args":   j.child(0, child, "y"),
+		"child source": j.child(0, &workflow.Script{Name: child.Name, Source: "changed"}, "x"),
+		"parent args":  otherArgs.child(0, child, "x"),
+		"parent name":  otherParent.child(0, child, "x"),
+	} {
+		if got, ok := other.Get(0); ok {
+			t.Errorf("%s unexpectedly reused %q", name, got)
+		}
+	}
+	parent.Source += "// changed"
+	changed, _, _ := openWorkflowJournal(workspace, parent, "one")
+	if got, ok := changed.child(0, child, "x").Get(0); ok {
+		t.Errorf("changed parent unexpectedly reused %q", got)
 	}
 }
