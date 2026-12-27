@@ -1,6 +1,12 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 // DefaultFor 按供应商给出正确的 base_url / 模型 / max_tokens。
 // 关键回归:base_url 只到域名(agent 再追加 /chat/completions),mimo 的 max_tokens=131072;
@@ -44,6 +50,73 @@ func TestDefaultMaxTokens(t *testing.T) {
 	}
 	if got := defaultMaxTokens("mimo-v2.6-pro"); got != 131072 {
 		t.Errorf("mimo max_tokens = %d, want 131072", got)
+	}
+}
+
+func TestLoadMaxTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path, err := Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, data string
+		flash, pro int
+	}{
+		{"empty file", "", 131072, 131072},
+		{"null document", "null", 131072, 131072},
+		{"zero and missing", "flash: {model: deepseek-flash, max_tokens: 0}\npro: {model: qwen4-max}", 0, 131072},
+		{"missing and zero", "flash: {model: deepseek-flash}\npro: {model: custom, max_tokens: 0}", 393216, 0},
+		{"positive", "flash: {max_tokens: 1}\npro: {max_tokens: 8192}", 1, 8192},
+		{"null and negative", "flash: {max_tokens: null}\npro: {model: deepseek-v4-pro, max_tokens: -1}", 131072, 393216},
+		{"missing role", "pro: {model: kimi-k3, max_tokens: 0}", 131072, 0},
+		{"merged zero", "flash: &f {max_tokens: 0}\npro: {<<: *f, max_tokens: 1234}", 0, 1234},
+		{"legacy model", "flash: {base_url: https://api.moonshot.cn/v1, model: kimi-k2.5}\npro: {max_tokens: 0}", 131072, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			Migrate()
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Flash.MaxTokens != tc.flash || cfg.Pro.MaxTokens != tc.pro {
+				t.Errorf("max_tokens = %d/%d, want %d/%d", cfg.Flash.MaxTokens, cfg.Pro.MaxTokens, tc.flash, tc.pro)
+			}
+		})
+	}
+}
+
+func TestMaxTokensYAMLRoundTrip(t *testing.T) {
+	cfg := DefaultFor("kimi", "fake-key")
+	cfg.Flash.Thinking = "enabled"
+	cfg.Pro.ReasoningEffort = "high"
+	cfg.Pro.MaxTokens = 4096
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Flash struct {
+			Limit *int `yaml:"max_tokens"`
+		} `yaml:"flash"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw.Flash.Limit == nil || *raw.Flash.Limit != 0 {
+		t.Fatal("explicit zero missing from YAML")
+	}
+	var got Config
+	if err := yaml.Unmarshal(data, &got); err != nil || got != *cfg {
+		t.Fatalf("model settings changed during YAML round trip: %v", err)
 	}
 }
 

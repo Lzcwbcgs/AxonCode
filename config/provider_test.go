@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestProviderRoundTrip 验证 provider.yaml 的存档/读取/列名闭环:
@@ -227,6 +229,53 @@ func isolatedProviderPath(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestProviderMaxTokens(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `old:
+  flash: {model: deepseek-flash}
+  pro: {model: custom, max_tokens: 0}
+other:
+  flash: {max_tokens: -1}
+`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 更新别的供应商不能把缺失的上限写成显式 0。
+	if err := SaveProvider("kimi", DefaultFor("kimi", "")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]map[string]struct {
+		Limit *int `yaml:"max_tokens"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if n := raw["other"]["flash"].Limit; n == nil || *n != -1 || raw["old"]["flash"].Limit != nil {
+		t.Fatal("rewriting a different provider changed an existing or missing max_tokens")
+	}
+	cfg, ok, err := LoadProvider("old")
+	if err != nil || !ok {
+		t.Fatalf("LoadProvider: ok=%v err=%v", ok, err)
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Flash.MaxTokens != 393216 || got.Pro.MaxTokens != 0 {
+		t.Fatalf("max_tokens = %d/%d, want 393216/0", got.Flash.MaxTokens, got.Pro.MaxTokens)
+	}
 }
 
 func TestProviderSavePreservesInvalidArchive(t *testing.T) {
