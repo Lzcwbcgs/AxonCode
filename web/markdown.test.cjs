@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
+const { rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -51,17 +52,33 @@ async function checkMessages() {
     if (el.children.length || el.textContent !== raw) throw Error(el.innerHTML);
     lib[method] = original;
   }
+  const text = '<b>Service unavailable</b> & **retry**';
+  send('delta', { kind: 'review_request', requestId: 1, name: 'test' });
+  await Vue.nextTick();
+  if (!document.querySelector('.review-mask')) throw Error('missing review');
+  for (let i = 0; i < 2; i++) {
+    send('delta', { kind: 'error', text });
+    await Vue.nextTick();
+  }
+  const errors = document.querySelectorAll('.stream-error');
+  if (errors.length !== 1 || errors[0].children.length || errors[0].textContent !== text ||
+      document.querySelector('.review-mask')) throw Error('expected a single plain-text error');
+  const input = document.querySelector('textarea');
+  if (!input || input.disabled || input.readOnly) throw Error('input unavailable after error');
+  send('delta', { kind: 'user_message', text: 'retry' });
+  await Vue.nextTick();
+  if (document.querySelector('.stream-error')) throw Error('stale error on next turn');
   document.body.textContent = 'checks passed';
 }
 
-test('offline Markdown for live, history and ask messages', t => {
+test('offline Markdown for messages and plain text for stream errors', t => {
   const chrome = process.env.CHROME_BIN || ({
     win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   }[process.platform] || '/usr/bin/google-chrome');
   if (!existsSync(chrome)) return t.skip('Set CHROME_BIN to run browser checks');
   const dir = mkdtempSync(join(tmpdir(), 'axon-web-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   cpSync(assets, dir, { recursive: true });
   const file = join(dir, 'index.html');
   writeFileSync(file, page.replace('<head>', `<head>

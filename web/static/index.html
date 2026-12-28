@@ -155,6 +155,7 @@
               <button class="approve" @click="submitAsk()">{{ t('ask.submit') }}</button>
             </div>
           </div>
+          <div v-if="streamError" class="stream-error" role="alert">{{ streamError }}</div>
         </div>
 
         <div class="controls-bar">
