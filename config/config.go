@@ -25,12 +25,15 @@ import (
 // ModelEntry 单个 role(flash / pro)的完整配置。
 //
 // 字段顺序需与 agent.ModelEntry 保持一致 —— tui 用 agent.ModelEntry(cfg.Flash) 整体类型转换。
-type ModelEntry struct {
+type ModelEntry modelEntry[int]
+
+// 内存中使用 int，读写 YAML 时用 *int 区分缺失或 null 与显式 0。
+type modelEntry[T int | *int] struct {
 	BaseURL       string `yaml:"base_url"`
 	Model         string `yaml:"model"`
 	APIKey        string `yaml:"api_key"`
-	ContextWindow int    `yaml:"context_window"` // 上下文窗口大小(tokens)
-	MaxTokens     int    `yaml:"max_tokens"`     // 单次生成的 completion 上限(tokens)
+	ContextWindow int    `yaml:"context_window"`       // 上下文窗口大小(tokens)
+	MaxTokens     T      `yaml:"max_tokens,omitempty"` // 单次生成的 completion 上限，0 表示请求不发 max_tokens
 	// 推理参数,跨供应商通用,空值绝对不发送 → 任何不支持的模型(MiMo、未来 OpenAI-兼容模型)
 	// 都不会被多余字段炸 400。用户主动设了才往 chat/completions 请求体里塞。
 	ReasoningEffort string `yaml:"reasoning_effort,omitempty"` // "low" / "medium" / "high"
@@ -45,6 +48,42 @@ type ModelEntry struct {
 type Config struct {
 	Flash ModelEntry `yaml:"flash"`
 	Pro   ModelEntry `yaml:"pro"`
+}
+
+type fileConfig struct {
+	Flash modelEntry[*int] `yaml:"flash"`
+	Pro   modelEntry[*int] `yaml:"pro"`
+}
+
+func withMaxTokens[A, B int | *int](m modelEntry[A], limit B) modelEntry[B] {
+	return modelEntry[B]{
+		m.BaseURL, m.Model, m.APIKey, m.ContextWindow, limit,
+		m.ReasoningEffort, m.Thinking, m.Vision,
+	}
+}
+
+func (m ModelEntry) forFile() modelEntry[*int] {
+	return withMaxTokens(modelEntry[int](m), &m.MaxTokens)
+}
+
+// MarshalYAML 新配置的 0 是显式值，只有旧配置缺失的字段才省略。
+func (m ModelEntry) MarshalYAML() (any, error) {
+	return m.forFile(), nil
+}
+
+func (c Config) forFile() fileConfig {
+	return fileConfig{Flash: c.Flash.forFile(), Pro: c.Pro.forFile()}
+}
+
+func (c fileConfig) config() Config {
+	entry := func(m modelEntry[*int]) ModelEntry {
+		limit := defaultMaxTokens(m.Model)
+		if m.MaxTokens != nil && *m.MaxTokens >= 0 {
+			limit = *m.MaxTokens
+		}
+		return ModelEntry(withMaxTokens(m, limit))
+	}
+	return Config{Flash: entry(c.Flash), Pro: entry(c.Pro)}
 }
 
 const (
@@ -285,10 +324,11 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	var c Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	var file fileConfig
+	if err := yaml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("解析 %s: %w", p, err)
 	}
+	c := file.config()
 	// 已下线的 model id 换成同族现役 id(见 migrate.go)。这里只改内存里的副本 ——
 	// 落盘由 Migrate() 在启动时统一做,免得每个 Load 调用方都去写一次文件。
 	migrateConfig(&c)
@@ -298,18 +338,16 @@ func Load() (*Config, error) {
 	if c.Pro.ContextWindow <= 0 {
 		c.Pro.ContextWindow = defaultContextWindow(c.Pro.Model)
 	}
-	if c.Flash.MaxTokens <= 0 {
-		c.Flash.MaxTokens = defaultMaxTokens(c.Flash.Model)
-	}
-	if c.Pro.MaxTokens <= 0 {
-		c.Pro.MaxTokens = defaultMaxTokens(c.Pro.Model)
-	}
 	return &c, nil
 }
 
 // Save 写配置到 ~/.axoncode/model.yaml,目录不存在会自动创建。
 // 文件权限 0600(只有当前用户可读写,因为含 api key)。
 func Save(c *Config) error {
+	return saveModelFile(c)
+}
+
+func saveModelFile(c any) error {
 	p, err := Path()
 	if err != nil {
 		return err

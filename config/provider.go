@@ -64,6 +64,8 @@ func IsPresetProvider(name string) bool {
 // Providers 是 provider.yaml 的反序列化目标:供应商名 → 该供应商的 {flash, pro} 配置。
 type Providers map[string]Config
 
+type providerFile map[string]fileConfig
+
 // ProviderPath 返回 ~/.axoncode/provider.yaml 绝对路径。
 func ProviderPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -80,7 +82,11 @@ func LoadProviders() (Providers, error) {
 	if err != nil {
 		return nil, err
 	}
-	migrateProviders(ps)
+	for name, c := range ps {
+		if migrateConfig(&c) {
+			ps[name] = c
+		}
+	}
 	return ps, nil
 }
 
@@ -90,13 +96,21 @@ func loadProvidersRaw() (Providers, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readProviders(path, false)
+	file, err := readProviders(path, false)
+	if err != nil {
+		return nil, err
+	}
+	ps := make(Providers, len(file))
+	for name, c := range file {
+		ps[name] = c.config()
+	}
+	return ps, nil
 }
 
-func readProviders(path string, forRewrite bool) (Providers, error) {
+func readProviders(path string, forRewrite bool) (providerFile, error) {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Providers{}, nil
+		return providerFile{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取供应商存档 %s 失败: %w", path, err)
@@ -105,7 +119,7 @@ func readProviders(path string, forRewrite bool) (Providers, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	// 读取时兼容新版字段。重写会丢失当前版本不认识的字段，因此必须严格解析。
 	dec.KnownFields(forRewrite)
-	var ps Providers
+	var ps providerFile
 	if err := dec.Decode(&ps); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("解析供应商存档 %s 失败，请检查 YAML 格式和字段", path)
 	}
@@ -118,7 +132,7 @@ func readProviders(path string, forRewrite bool) (Providers, error) {
 		return nil, fmt.Errorf("解析供应商存档 %s 失败，请检查文件末尾的 YAML 格式", path)
 	}
 	if ps == nil {
-		ps = Providers{}
+		ps = providerFile{}
 	}
 	return ps, nil
 }
@@ -133,18 +147,18 @@ func SaveProviderAs(name string, c *Config, previous string) error {
 	if name == "" || c == nil {
 		return nil
 	}
-	return updateProviders(func(ps Providers) bool {
+	return updateProviders(func(ps providerFile) bool {
 		if previous != "" && previous != name {
 			delete(ps, previous)
 		}
-		ps[name] = *c
+		ps[name] = c.forFile()
 		return true
 	})
 }
 
 // DeleteProvider 只修改存档，名称不存在时无需写入。
 func DeleteProvider(name string) error {
-	return updateProviders(func(ps Providers) bool {
+	return updateProviders(func(ps providerFile) bool {
 		if _, ok := ps[name]; !ok {
 			return false
 		}
@@ -156,7 +170,7 @@ func DeleteProvider(name string) error {
 // 同一进程内所有存档变更共用读改写锁，避免并发更新覆盖彼此。
 var providerMu sync.Mutex
 
-func updateProviders(change func(Providers) bool) error {
+func updateProviders(change func(providerFile) bool) error {
 	providerMu.Lock()
 	defer providerMu.Unlock()
 	path, err := ProviderPath()

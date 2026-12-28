@@ -110,6 +110,17 @@ func migrateConfig(c *Config) bool {
 	return flash || pro
 }
 
+// 只更新模型和窗口，保留原文件中 max_tokens 的缺失、零值或其它数值。
+func (f *fileConfig) migrate() bool {
+	c := f.config()
+	if !migrateConfig(&c) {
+		return false
+	}
+	f.Flash = withMaxTokens(modelEntry[int](c.Flash), f.Flash.MaxTokens)
+	f.Pro = withMaxTokens(modelEntry[int](c.Pro), f.Pro.MaxTokens)
+	return true
+}
+
 // Migrate 把 model.yaml 和 provider.yaml 里的过期 model id 就地换成现役 id 并落盘。
 // 静默、best-effort:没有过期 id 就一个字节都不写,任何错误都吞掉(内存层已兜住本次运行)。
 // 在读配置前调一次即可(见 main.loadOrEmptyConfig)。
@@ -130,14 +141,14 @@ func migrateModelFile() {
 	if err != nil {
 		return
 	}
-	var c Config
+	var c fileConfig
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return
 	}
-	if !migrateConfig(&c) {
+	if !c.migrate() {
 		return
 	}
-	_ = Save(&c)
+	_ = saveModelFile(c)
 }
 
 // migrateProviderFile 迁移 ~/.axoncode/provider.yaml 里每个供应商存档。
@@ -146,10 +157,10 @@ func migrateProviderFile() {
 	_ = updateProviders(migrateProviders)
 }
 
-func migrateProviders(ps Providers) bool {
+func migrateProviders(ps providerFile) bool {
 	changed := false
 	for name, c := range ps {
-		if migrateConfig(&c) {
+		if c.migrate() {
 			ps[name] = c
 			changed = true
 		}
