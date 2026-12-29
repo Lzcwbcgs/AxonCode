@@ -76,12 +76,12 @@ func newSetupCustomFields() []textinput.Model {
 	return fields
 }
 
-// atoiOr 把字符串解析为正整数;空 / 非法 / 非正 → 回退 def。
-func atoiOr(s string, def int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
+// parseMaxTokens 保留显式的 0（请求不发 max_tokens），留空、负数或非法输入才取默认值。
+func parseMaxTokens(s string) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n >= 0 {
 		return n
 	}
-	return def
+	return config.CustomDefaultMaxTokens
 }
 
 // overlayCentered 把 fg(modal)叠在 bg(主 UI)上居中显示。
@@ -235,7 +235,7 @@ func (m model) setupProviderRows() []string {
 
 // prefillCustomFields 把已存供应商的配置回填进自定义表单,供二次修改。
 // name 字段一并填上原名:直接 Enter 就是覆盖同名槽,改掉它则是改名(见 submitSetup)。
-// max_tokens / context_window 为 0(未设,走模型默认)时留空,免得把一个凭空的数字固化进配置。
+// max_tokens 为 0 时必须原样回填，留空会在保存时改成通用默认值。
 func (m *model) prefillCustomFields(name string) {
 	cfg, ok, err := app.ArchivedProvider(name)
 	if err != nil || !ok {
@@ -256,12 +256,12 @@ func (m *model) prefillCustomFields(name string) {
 	set(fCustomFlashBaseURL, cfg.Flash.BaseURL)
 	set(fCustomFlashModel, cfg.Flash.Model)
 	set(fCustomFlashAPIKey, cfg.Flash.APIKey)
-	set(fCustomFlashMaxTokens, num(cfg.Flash.MaxTokens))
+	set(fCustomFlashMaxTokens, strconv.Itoa(cfg.Flash.MaxTokens))
 	set(fCustomFlashCtxWindow, num(cfg.Flash.ContextWindow))
 	set(fCustomProBaseURL, cfg.Pro.BaseURL)
 	set(fCustomProModel, cfg.Pro.Model)
 	set(fCustomProAPIKey, cfg.Pro.APIKey)
-	set(fCustomProMaxTokens, num(cfg.Pro.MaxTokens))
+	set(fCustomProMaxTokens, strconv.Itoa(cfg.Pro.MaxTokens))
 	set(fCustomProCtxWindow, num(cfg.Pro.ContextWindow))
 }
 
@@ -921,7 +921,7 @@ func (m *model) buildCustomConfig() (*config.Config, string, string) {
 		BaseURL:       v(fCustomFlashBaseURL),
 		Model:         v(fCustomFlashModel),
 		APIKey:        v(fCustomFlashAPIKey),
-		MaxTokens:     atoiOr(v(fCustomFlashMaxTokens), config.CustomDefaultMaxTokens),
+		MaxTokens:     parseMaxTokens(v(fCustomFlashMaxTokens)),
 		ContextWindow: config.ParseContextWindow(v(fCustomFlashCtxWindow), config.CustomDefaultContextWindow),
 	}
 	if flash.BaseURL == "" || flash.Model == "" {
@@ -931,7 +931,7 @@ func (m *model) buildCustomConfig() (*config.Config, string, string) {
 		BaseURL:       v(fCustomProBaseURL),
 		Model:         v(fCustomProModel),
 		APIKey:        v(fCustomProAPIKey),
-		MaxTokens:     atoiOr(v(fCustomProMaxTokens), config.CustomDefaultMaxTokens),
+		MaxTokens:     parseMaxTokens(v(fCustomProMaxTokens)),
 		ContextWindow: config.ParseContextWindow(v(fCustomProCtxWindow), flash.ContextWindow),
 	}
 	if pro.BaseURL == "" {
