@@ -230,12 +230,12 @@ type model struct {
 	// 让终端原生处理右键粘贴与文字选择。用 F2 切换。
 	mousePassthrough bool
 
-	// 鼠标 chat 矩形选区。selecting=true 表示左键在 chat 区按下后还没松开;
-	// selAnchor / selEnd 是选区两端 (cellPos: 显示列 + wrapped 行号)。
-	// 松开左键时:抠出选区内文本写到系统剪贴板,然后 selecting=false 高亮自动消失。
-	selecting bool
-	selAnchor cellPos
-	selEnd    cellPos
+	// 松手后保留高亮；只有按住左键时滚轮才扩展选区。
+	selecting    bool
+	chatDragging bool
+	chatScroll   chatScrollState
+	selAnchor    cellPos
+	selEnd       cellPos
 
 	// 输入框选区态(鼠标拖拽触发的"部分选择",用于复制片段)。true 时按
 	// inputSelAnchor/inputSelEnd 在输入框可见行上画反色。坐标口径与 chat 选区一致
@@ -830,25 +830,39 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input.SetWidth(leftW - inputGutterWidth)
 		m.syncInputHeight()
 		// 窗口尺寸变了 → wrap 重算 → 老 line 号失效,必须清选区
-		m.selecting = false
+		m.resetChatInteraction()
 		m.inputSelecting = false
 		m.refreshViewport()
 
+	case chatScrollTick:
+		cmd := m.advanceChatScroll(msg)
+		return m, cmd
+
+	case tea.BlurMsg:
+		m.resetChatInteraction()
+		m.inputSelecting = false
+		m.inputDragging, m.scrollbarDragging = false, false
+		return m, nil
+
 	case tea.MouseWheelMsg:
 		// modal 期间忽略
-		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.chatMouseBlocked() {
 			return m, nil
 		}
-		// 滚轮:按鼠标所在区域分流——输入区翻多行输入,历史区翻对话;顺便取消选区。
-		// 输入框随对话高度动态浮动，按本帧 metrics 命中判断。
-		if m.selecting {
-			m.selecting = false
+		// 拖选期间即使指针越过输入框，滚轮仍归聊天区。
+		if m.chatDragging {
+			m.stopChatScroll()
+			m.chatViewport, _ = m.chatViewport.Update(msg)
+			m.moveChatSelection(msg.X, msg.Y, m.metrics())
+			return m, nil
 		}
+		m.selecting = false
 		mtr := m.metrics()
 		if msg.Y >= mtr.inputTopBarY && msg.Y <= mtr.inputBotBarY {
 			// 分隔线以下=输入区。textarea 的滚动由光标驱动(视口强制跟随光标),
 			// 直接透传 MouseWheelMsg 滚不动;改成发 KeyPressMsg 上/下,让光标移动带动视口滚动,
 			// 这样粘贴长文本后也能滚到开头(实测确认)。
+			m.stopChatScroll()
 			key := tea.KeyDown
 			if msg.Button == tea.MouseWheelUp {
 				key = tea.KeyUp
@@ -857,12 +871,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input, c = m.input.Update(tea.KeyPressMsg(tea.Key{Code: key}))
 			return m, c
 		}
-		var c tea.Cmd
-		m.chatViewport, c = m.chatViewport.Update(msg)
-		return m, c
+		cmd := m.scrollChatWheel(msg)
+		return m, cmd
 
 	case tea.MouseClickMsg:
-		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.chatMouseBlocked() {
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
@@ -875,6 +888,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		m.resetChatInteraction()
 		mtr := m.metrics()
 		// chat 区:X 从 0 起,Y 从 0 起(无顶栏)。滚动条占最右 1 列 [chatW, chatW+scrollbarWidth)。
 		chatLeft, chatTop := 0, 0
@@ -883,7 +897,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 先判滚动条区:命中就进入拖拽态并按 Y 滚动,return —— 不落到选区逻辑。
 		if msg.X >= mtr.chatW && msg.X < mtr.chatW+scrollbarWidth && msg.Y >= chatTop && msg.Y < chatBottom {
 			m.scrollbarDragging = true
-			m.scrollChatToTrackRow(msg.Y-chatTop, mtr.bodyH)
+			m.scrollChatToTrackRow(msg.Y, mtr.bodyH)
 			return m, nil
 		}
 
@@ -901,10 +915,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.inputDragging = true
 			m.inputDragStartX, m.inputDragStartY = msg.X, msg.Y
-			if m.selecting {
-				m.selecting = false
-			}
-			m.refreshViewport()
 			return m, nil
 		}
 
@@ -913,30 +923,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			line := m.chatViewport.YOffset() + (msg.Y - chatTop)
 			m.selAnchor = cellPos{col: col, line: line}
 			m.selEnd = m.selAnchor
-			m.selecting = true
-			m.refreshViewport()
-		} else if m.selecting {
-			m.selecting = false
-			m.refreshViewport()
+			m.selecting, m.chatDragging = true, true
 		}
 		return m, nil
 
 	case tea.MouseMotionMsg:
-		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.chatMouseBlocked() {
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
 			return m, nil
 		}
 		mtr := m.metrics()
-		// chat 区:X 从 0 起,Y 从 0 起(无顶栏)。内容列 [0, chatW),滚动条列在 chatW。
-		chatLeft, chatTop := 0, 0
-		chatRight := chatLeft + mtr.chatW // 选区夹取到内容列
-		chatBottom := chatTop + mtr.bodyH
-
 		// 滚动条拖拽优先:正按在滚动条上 → 按光标 Y 滚动,return,不进选区逻辑。
 		if m.scrollbarDragging {
-			m.scrollChatToTrackRow(msg.Y-chatTop, mtr.bodyH)
+			m.scrollChatToTrackRow(msg.Y, mtr.bodyH)
 			return m, nil
 		}
 
@@ -956,28 +957,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		if m.selecting {
-			scrolled := false
-			if msg.Y < chatTop && !m.chatViewport.AtTop() {
-				m.chatViewport.ScrollUp(1)
-				scrolled = true
-			} else if msg.Y >= chatBottom && !m.chatViewport.AtBottom() {
-				m.chatViewport.ScrollDown(1)
-				scrolled = true
-			}
-			cx := min(max(msg.X, chatLeft), chatRight-1)
-			cy := min(max(msg.Y, chatTop), chatBottom-1)
-			col := cx - chatLeft
-			line := m.chatViewport.YOffset() + (cy - chatTop)
-			if scrolled || m.selEnd.col != col || m.selEnd.line != line {
-				m.selEnd = cellPos{col: col, line: line}
-				m.refreshViewport()
-			}
+		if m.chatDragging {
+			m.moveChatSelection(msg.X, msg.Y, mtr)
+			cmd := m.trackChatEdge(msg.Y, mtr.bodyH)
+			return m, cmd
 		}
 		return m, nil
 
 	case tea.MouseReleaseMsg:
-		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.chatMouseBlocked() {
+			m.resetChatInteraction()
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
@@ -1002,7 +991,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.selecting {
+		if m.chatDragging {
+			m.stopChatScroll()
+			m.chatDragging = false
+			m.selecting = m.selAnchor != m.selEnd
 			// 写剪贴板:本地原生优先、远程/失败才 OSC52(见 copySelection / clipboardWriteCmd)。
 			// 不清 selecting:保留高亮,直到用户点别处 / 滚轮 / 改尺寸 / 开始新选择。
 			if cmd := m.copySelection(); cmd != nil {
@@ -1105,6 +1097,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lspResult = string(msg)
 		return m, nil
 	case tea.KeyPressMsg:
+		m.stopChatScroll()
+		if m.chatDragging {
+			m.chatDragging, m.selecting = false, false
+		}
 		if m.lspMenu != nil {
 			return m.lspKey(msg.String())
 		}
@@ -2861,6 +2857,7 @@ func (m *model) undoLastTurn() {
 	}
 	m.syncState(m.service.Snapshot())
 	// 显示重建:清空后按截断后的 history 重放,再叠一行撤销提示。
+	m.resetChatInteraction()
 	m.chatContent.Reset()
 	rebuildChatFromHistory(m.chatContent, m.history)
 	// 原输入回填(仅当输入框为空,不覆盖用户已敲入的新内容)。
@@ -3231,7 +3228,7 @@ func (m *model) insertPastedText(text string) tea.Cmd {
 func (m *model) toggleMousePassthrough() {
 	m.mousePassthrough = !m.mousePassthrough
 	metaUpdate(func(mm *meta) { mm.MousePassthrough = m.mousePassthrough })
-	m.selecting = false
+	m.resetChatInteraction()
 	m.inputSelecting = false
 	m.inputDragging = false
 	m.scrollbarDragging = false
@@ -3373,8 +3370,7 @@ func (m *model) collectSelectionText() string {
 	if w <= 0 {
 		return ""
 	}
-	content := m.renderChatDisplayContent(w)
-	return extractSelectionText(content, m.selAnchor, m.selEnd, w)
+	return extractSelectionText(m.chatViewport.GetContent(), m.selAnchor, m.selEnd, w)
 }
 
 // renderMarkdown 用 glamour 渲染 markdown 到 styled ANSI。
@@ -3470,14 +3466,14 @@ func (m *model) mdRenderer(width int) *glamour.TermRenderer {
 // padLinesToWidth 里也有一道同样的归一化(见 dashboard.go),但它作用在
 // m.chatViewport.View() 的**输出**上:那时候行已经选错了,把字符洗干净也换不回正确的行。
 //
-// refreshViewport(上屏)与 collectSelectionText(复制)共用本函数,选区行号才能和用户
+// 上屏和复制共用 viewport 中的内容,选区行号才能和用户
 // 屏幕上看到的一一对应 —— 早先两边一个洗过 \r、一个没洗,含 \r 的历史里复制会错行。
 func (m *model) renderChatDisplayContent(w int) string {
 	return sanitizeCursorMovers(normalizeNewlines(m.renderChatBaseContent(w)))
 }
 
 // renderChatBaseContent 渲染 chat 区基础内容(含色条 / 思考动画 / plan),不含选区高亮。
-// refreshViewport 和 collectSelectionText 共享这份输出,保证"屏幕显示"和"复制到剪贴板"基于
+// 上屏与复制共享这份输出,保证"屏幕显示"和"复制到剪贴板"基于
 // 同一份文本(避免之前 collectSelectionText 走 ansi.Wrap raw,行号跟 markdown 渲染对不上的 bug)。
 func (m *model) renderChatBaseContent(w int) string {
 	// 按 segment 渲染:每段独立缓存 ANSI,流式期间只有最后一段(被 Append 清过 ansi)
@@ -3526,9 +3522,6 @@ func (m *model) refreshViewport() {
 	w := m.chatViewport.Width()
 
 	content := m.renderChatDisplayContent(w)
-	if m.selecting && w > 0 {
-		content = applySelectionHighlight(content, m.selAnchor, m.selEnd, w)
-	}
 	// 裸 \r 必须在**进 viewport 之前**清掉,不能等渲染完再洗。
 	//
 	// viewport 按行切分与 softWrap 都会把裸 \r 当作行内字符:一条 "A\rB" 会被当成
@@ -3538,7 +3531,7 @@ func (m *model) refreshViewport() {
 	// padLinesToWidth 里早有一道同样的归一化(见 dashboard.go),但它作用在
 	// m.chatViewport.View() 的**输出**上:那时候行已经选错了,把字符洗干净也换不回正确的行。
 	m.chatViewport.SetContent(content)
-	if atBottom {
+	if atBottom && !m.chatDragging {
 		m.chatViewport.GotoBottom()
 	}
 }

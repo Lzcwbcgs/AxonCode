@@ -51,6 +51,7 @@ func (m *model) submitSessionSwitch() {
 		return
 	}
 	m.syncState(m.service.Snapshot())
+	m.resetChatInteraction()
 	m.chatContent.Reset()
 	rebuildChatFromHistory(m.chatContent, m.history)
 	title := target.Title
@@ -67,6 +68,7 @@ func (m *model) startNewConversation() {
 		return
 	}
 	m.syncState(m.service.Snapshot())
+	m.resetChatInteraction()
 	m.chatContent.Reset()
 	m.openWelcomeBanner()
 	m.appendChat("System", T("session.new"))
@@ -81,7 +83,7 @@ func (m *model) toggleStatusPanel() {
 	m.chatViewport.SetWidth(leftW)
 	m.chatViewport.SetHeight(vpH)
 	m.input.SetWidth(leftW - inputGutterWidth) // 输入区跟着左列宽变化(状态栏显隐改变 leftW)
-	m.selecting = false
+	m.resetChatInteraction()
 	m.refreshViewport()
 }
 
