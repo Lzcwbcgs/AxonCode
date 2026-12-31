@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"time"
 )
 
 // AgentCall 是 JS 里一次 agent(prompt, opts) 调用解析后的全部参数。
@@ -95,6 +96,10 @@ func (b *Budget) spent() int {
 
 // RunOptions 是 Run 的全部可选依赖。Executor 必填,其余可空。
 type RunOptions struct {
+	// ScriptTimeout 限制脚本累计执行时间，不含等待 agent 和子工作流的时间。
+	// <=0 默认 30 秒。调用方 ctx 的取消和截止时间始终有效。
+	ScriptTimeout time.Duration
+
 	// Args 透传给脚本的 main(args) 和全局 args(JSON 往返,任意可序列化值)。
 	Args any
 	// Executor 跑子 agent 的实现(必填)。

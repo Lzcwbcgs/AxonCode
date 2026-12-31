@@ -3,10 +3,17 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/fastschema/qjs"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 )
 
 // batchResult 是 __agentBatch 回给 JS 的单个结果(JSON:{ok, result, error})。
@@ -83,6 +90,45 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 	return results
 }
 
+var errWorkflowResource = errors.New("workflow: 脚本不允许直接访问文件系统或阻塞等待系统事件")
+
+// qjs 强制挂载目录并使用系统 nanosleep，进入 poll_oneoff 后无法用 ctx 中断。
+// 在 WASI 边界拒绝路径操作和阻塞等待，直接导入 qjs:os 也受同样限制。
+func workflowListener(def api.FunctionDefinition) experimental.FunctionListener {
+	if def.ModuleName() != "wasi_snapshot_preview1" ||
+		(def.Name() != "poll_oneoff" && !strings.HasPrefix(def.Name(), "path_")) {
+		return nil
+	}
+	return experimental.FunctionListenerFunc(func(context.Context, api.Module, api.FunctionDefinition, []uint64, experimental.StackIterator) {
+		panic(errWorkflowResource) // wazero 将其转换为 WASM 调用错误
+	})
+}
+
+// qjs v0.0.6 的 New_QJS 未使用 MaxExecutionTime。用可取消的 WASM 上下文
+// 计时，跨多次调用累计，只有 JS 线程同步等待外部任务时才暂停。
+type scriptBudget struct {
+	remaining time.Duration
+	started   time.Time
+	timer     *time.Timer
+	cancel    context.CancelCauseFunc
+}
+
+func (b *scriptBudget) resume() {
+	b.started = time.Now()
+	b.timer = time.AfterFunc(b.remaining, func() { b.cancel(context.DeadlineExceeded) })
+}
+
+func (b *scriptBudget) pause() {
+	if b.timer == nil {
+		return
+	}
+	b.remaining -= time.Since(b.started)
+	if !b.timer.Stop() || b.remaining <= 0 {
+		b.cancel(context.DeadlineExceeded)
+	}
+	b.timer = nil
+}
+
 // Run 执行一个 workflow 脚本,返回它 main(args) 的最终结果(字符串;若返回对象则为其 JSON)。
 //
 // 流程:建 qjs runtime → 注入原语 __agent/__log/__phase/__budget* → 跑 prelude 定义全局 API
@@ -93,13 +139,6 @@ func Run(ctx context.Context, script *Script, opts RunOptions) (result string, r
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	// JS may catch an agent error, but it cannot turn parent cancellation into
-	// a successful workflow and cause the caller to discard resume results.
-	defer func() {
-		if err := ctx.Err(); err != nil {
-			result, runErr = "", err
-		}
-	}()
 	if script == nil {
 		return "", fmt.Errorf("workflow: script 为空")
 	}
@@ -107,14 +146,54 @@ func Run(ctx context.Context, script *Script, opts RunOptions) (result string, r
 		return "", fmt.Errorf("workflow: 未提供 Executor")
 	}
 
-	rt, err := qjs.New()
+	// qjs 会把 CWD 挂载为 WASI 根目录，留空则默认暴露宿主工作目录。
+	dir, err := os.MkdirTemp("", "axon-workflow-*")
+	if err != nil {
+		return "", fmt.Errorf("workflow: 创建隔离目录失败: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	// wazero 中断后模块已关闭，qjs 的调用和 Close 都可能 panic。
+	// 取消优先于脚本结果（即使 JS catch 了异常），以保留续跑记录。
+	defer func() {
+		failure := recover()
+		trap, _ := failure.(error)
+		switch {
+		case parent.Err() != nil:
+			result, runErr = "", parent.Err()
+		case ctx.Err() != nil:
+			result, runErr = "", context.Cause(ctx)
+		case errors.Is(trap, errWorkflowResource):
+			result, runErr = "", errWorkflowResource
+		case failure != nil:
+			result, runErr = "", fmt.Errorf("workflow %q: JS 运行时异常: %v", script.Name, failure)
+		}
+	}()
+	rt, err := qjs.New(qjs.Option{
+		Context:            experimental.WithFunctionListenerFactory(ctx, experimental.FunctionListenerFactoryFunc(workflowListener)),
+		CloseOnContextDone: true,
+		CWD:                dir,
+		Stdout:             io.Discard,
+		Stderr:             io.Discard,
+		MemoryLimit:        64 << 20,
+		MaxStackSize:       512 << 10,
+	})
 	if err != nil {
 		return "", fmt.Errorf("workflow: 创建 JS 运行时失败: %w", err)
 	}
 	defer rt.Close()
+	budget := &scriptBudget{remaining: opts.ScriptTimeout, cancel: cancel}
+	if budget.remaining <= 0 {
+		budget.remaining = 30 * time.Second
+	}
+	budget.resume()
+	defer budget.pause()
 	qc := rt.Context()
 
-	bindPrimitives(ctx, qc, opts)
+	bindPrimitives(ctx, qc, opts, budget)
 
 	// prelude:全局脚本(非 module),把对外 API 定义到 globalThis。
 	// 说明:本函数用的是一次性 runtime,结束时 rt.Close() 会整体回收所有 JS 值。
@@ -157,7 +236,7 @@ func Run(ctx context.Context, script *Script, opts RunOptions) (result string, r
 }
 
 // bindPrimitives 把引擎底层原语注入 globalThis,供 prelude 里的 API 调用。
-func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
+func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions, budget *scriptBudget) {
 	// seq 是 agent 执行序号:每个 agent 按 JS 执行顺序分配一个,作为 resume 缓存的 key。
 	// __agentSync / __agentBatch 都在 JS 线程上被同步调用(单线程),所以这个计数器无需加锁。
 	seq := 0
@@ -188,10 +267,12 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 		if err := json.Unmarshal([]byte(args[0].String()), &call); err != nil {
 			return nil, fmt.Errorf("__agentSync: 参数解析失败: %w", err)
 		}
+		budget.pause()
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		result, err := opts.Executor.Agent(ctx, call)
+		budget.resume()
 		if err != nil {
 			return nil, err // → JS 异常 → agent() 的 rejected promise
 		}
@@ -224,7 +305,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 		if seq > maxAgents {
 			return nil, fmt.Errorf("workflow: 子 agent 总数超过上限 %d(parallel 批量,疑似脚本失控),已中止", maxAgents)
 		}
+		budget.pause()
 		results := runBatch(ctx, base, payloads, opts)
+		budget.resume()
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -252,7 +335,12 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 		if s := args[1].String(); s != "" && s != "null" {
 			_ = json.Unmarshal([]byte(s), &childArgs)
 		}
+		budget.pause()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		res, err := opts.RunChild(ctx, name, childArgs)
+		budget.resume()
 		if err != nil {
 			return nil, err
 		}
