@@ -21,7 +21,8 @@ func (c AgentCall) ResultValidator() (func(string) error, error) {
 	}
 	const root = "urn:axoncode:workflow:output"
 	compiler := jsonschema.NewCompiler()
-	// 默认 loader 能读本地文件。只解析内嵌引用，不为脚本访问文件或网络。
+	// 用空 SchemeURLLoader 替换默认的 FileLoader，禁止通过 $ref 加载外部文件或网络资源。
+	// 文档内引用和库内置的元 schema 仍可解析。
 	compiler.UseLoader(jsonschema.SchemeURLLoader{})
 	if err := compiler.AddResource(root, doc); err != nil {
 		return nil, fmt.Errorf("workflow: 注册 JSON Schema 失败: %w", err)

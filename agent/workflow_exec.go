@@ -313,8 +313,7 @@ func runWorkflowEmitting(
 			SkillCatalog: skillCatalog,
 			Mode:         mode,
 			Emit:         prog.emitMsg,
-			FullOutput:   true, // workflow 的 agent 要完整结果(报告/JSON/列表),不限 200 字
-			WantJSON:     call.HasSchema(),
+			FullOutput:   true,   // workflow 的 agent 要完整结果(报告/JSON/列表),不限 200 字
 			Schema:       schema, // 非空 → 注册 structured_output 工具,结果取自工具调用
 		})
 

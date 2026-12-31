@@ -39,12 +39,9 @@ type subAgentInput struct {
 	// (审查报告 / JSON / 列表等)。workflow 的 agent() 调用用它;CreatePlan 节点保持简短。
 	FullOutput bool
 
-	// WantJSON=true 表示这步声明了 schema、产出必须是合法 JSON。
-	WantJSON bool
-
 	// Schema 非空 → 注册一个 structured_output 工具(参数即此 schema),让子 agent 通过【调用工具】
 	// 提交结构化结果。工具参数和正文兜底都必须通过同一份 schema 校验。
-	// 这是对齐 Claude Code 的根本做法;WantJSON 的"校验正文+重试"退为模型不调工具时的兜底。
+	// 只要求合法 JSON 而不限制其结构时，使用空 schema 对象 {}。
 	Schema json.RawMessage
 }
 
@@ -102,7 +99,8 @@ func estimateConvoTokens(convo []ChatMessage) int {
 // structuredReply 只接受当轮完整的最终结果。普通调研工具仍交给正常的工具循环。
 func structuredReply(content string, calls []ToolCall, finish string, truncated bool, validate func(string) error) (string, bool, error) {
 	if truncated {
-		return "", false, fmt.Errorf("结构化输出因长度限制被截断")
+		// 调研阶段的普通工具参数也可能被截断，整轮丢弃并重试，避免执行残缺调用。
+		return "", false, fmt.Errorf("模型输出因长度限制被截断")
 	}
 	if len(calls) == 0 {
 		if finish != "stop" {
@@ -141,13 +139,9 @@ func structuredReply(content string, calls []ToolCall, finish string, truncated 
 func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 	ctx = tools.WithFileVersions(ctx, new(tools.FileVersions))
 	var validate func(string) error
-	if len(in.Schema) > 0 || in.WantJSON {
-		schema := in.Schema
-		if len(schema) == 0 {
-			schema = json.RawMessage("true") // 只要求合法 JSON
-		}
+	if len(in.Schema) > 0 {
 		var err error
-		validate, err = (workflow.AgentCall{Schema: schema}).ResultValidator()
+		validate, err = (workflow.AgentCall{Schema: in.Schema}).ResultValidator()
 		if err != nil {
 			return subAgentResult{Err: err}
 		}
@@ -265,7 +259,7 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 				}
 				badOutputRetries++
 				// 不把残缺的工具调用写入历史，否则下一轮可能因参数无效或缺少工具响应而被拒绝。
-				convo = append(convo, ChatMessage{Role: "user", Content: "上次结构化输出不完整或不符合 schema。请缩短内容，单独调用一次 structured_output 重新提交完整结果。"})
+				convo = append(convo, ChatMessage{Role: "user", Content: "上次输出被截断或不符合要求。若仍需调研，请缩短参数后重试工具调用。调研完成后，请单独调用一次 structured_output，提交符合 schema 的完整结果。"})
 				continue
 			}
 			if final {

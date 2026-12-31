@@ -13,12 +13,13 @@ func TestStructuredOutputRetry(t *testing.T) {
 	orig := streamOnceFn
 	defer func() { streamOnceFn = orig }()
 	const valid = `{"n":1}`
-	in := subAgentInput{Entry: ModelEntry{ContextWindow: 65536, MaxTokens: 512}, FullOutput: true, WantJSON: true,
+	in := subAgentInput{Entry: ModelEntry{ContextWindow: 65536, MaxTokens: 512}, FullOutput: true,
 		Schema: []byte(`{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}`)}
 	for _, tc := range []struct {
 		name, args, finish string
 	}{
 		{"truncated tool", valid, "length"},
+		{"truncated research", `{"path":`, "length"},
 		{"malformed tool", `{"n":`, "tool_calls"},
 		{"trailing value", valid + valid, "tool_calls"},
 		{"missing field", "{}", "tool_calls"},
@@ -46,7 +47,11 @@ func TestStructuredOutputRetry(t *testing.T) {
 				}
 				var callsOut []ToolCall
 				if tc.args != "" {
-					callsOut = []ToolCall{{Function: ToolCallFunc{Name: "structured_output", Arguments: tc.args}}}
+					name := "structured_output"
+					if tc.name == "truncated research" {
+						name = "Read"
+					}
+					callsOut = []ToolCall{{Function: ToolCallFunc{Name: name, Arguments: tc.args}}}
 				}
 				body := valid
 				if tc.name == "wrong body" {
