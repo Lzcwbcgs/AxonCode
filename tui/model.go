@@ -2409,6 +2409,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 不再单独往 chat 里打一行,避免和底部"就绪/完成"指示重复。
 		m.refreshViewport()
 
+		// 立即刷新余额，计费延迟时只让最后一轮的定时查询生效。
+		m.balanceGen++
+		if probe := balanceProbeCmd(m.models); probe != nil {
+			return m, tea.Batch(probe, balanceSettleCmd(m.balanceGen))
+		}
 		return m, nil
 	case agent.StreamErrMsg:
 		if m.turn == nil {

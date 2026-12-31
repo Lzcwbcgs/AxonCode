@@ -2,11 +2,15 @@ package tui
 
 import (
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"axoncode/agent"
+	"axoncode/runner"
 
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 )
 
 // 带 key 的 model:balanceProbeCmd 只在有 key + base_url 时才返回非 nil,
@@ -57,44 +61,59 @@ func TestBalanceSettleTickDroppedWhenStale(t *testing.T) {
 	}
 }
 
-// 连续 N 轮只应留下最后一口钟:模拟每轮 balanceGen++ 后,
-// 只有最新代数的 tick 会真的探测,之前的全部丢弃。
-func TestBalanceSettleDebounceAcrossTurns(t *testing.T) {
+func TestBalanceStreamDoneWithoutKey(t *testing.T) {
 	m := balanceTestModel()
-
-	const turns = 20
-	var gens []int
-	for i := 0; i < turns; i++ {
-		m.balanceGen++ // 对应 StreamDoneMsg 里的自增
-		gens = append(gens, m.balanceGen)
-	}
-
-	fired := 0
-	for _, g := range gens { // 所有轮次挂的钟都到点
-		if _, cmd := m.Update(balanceSettleTickMsg{gen: g}); cmd != nil {
-			fired++
-		}
-	}
-	t.Logf("连聊 %d 轮 → 挂了 %d 口钟,实际触发探测 %d 次", turns, len(gens), fired)
-	if fired != 1 {
-		t.Errorf("❌ 连聊 %d 轮应只有最后一口钟触发探测,实际触发 %d 次", turns, fired)
+	m.models.Flash.APIKey = ""
+	m.turn = &runner.Turn{}
+	if _, cmd := m.Update(agent.StreamDoneMsg{}); cmd != nil {
+		t.Fatal("无密钥时不应安排余额查询或延迟校准")
 	}
 }
 
-// 每轮回答结束(StreamDoneMsg)应推进代数,否则防抖无从谈起。
-// 这里只锁「代数会变」这个契约,不跑整条 StreamDone 路径(依赖太重)。
-func TestBalanceGenAdvancesPerTurn(t *testing.T) {
-	m := balanceTestModel()
-	before := m.balanceGen
-	m.balanceGen++ // StreamDoneMsg 中的自增
-	if m.balanceGen == before {
-		t.Error("❌ 每轮结束必须推进 balanceGen,否则旧钟无法被识别为过期")
-	}
-	// 新钟应被接受,紧邻的旧钟应被丢弃
-	if _, cmd := m.Update(balanceSettleTickMsg{gen: before}); cmd != nil {
-		t.Error("❌ 上一轮的钟应已过期")
-	}
-	if _, cmd := m.Update(balanceSettleTickMsg{gen: m.balanceGen}); cmd == nil {
-		t.Error("❌ 当前轮的钟应触发探测")
-	}
+// 运行实际回合结束命令。测试供应商不支持余额查询，会立即返回 balanceMsg，不访问网络。
+func TestBalanceSettleDebounceAcrossTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := balanceTestModel()
+		finish := func() <-chan tea.Msg {
+			t.Helper()
+			m.turn = &runner.Turn{}
+			m.streaming = true
+			next, cmd := m.Update(agent.StreamDoneMsg{})
+			m = next.(model)
+			if cmd == nil {
+				t.Fatal("回合结束未发出余额查询")
+			}
+			batch, ok := cmd().(tea.BatchMsg)
+			if !ok || len(batch) != 2 {
+				t.Fatal("应同时安排即时查询和延迟校准")
+			}
+			results := make(chan tea.Msg, len(batch))
+			start := time.Now()
+			for _, run := range batch {
+				go func() { results <- run() }()
+			}
+			if _, ok := (<-results).(balanceMsg); !ok || time.Since(start) != 0 {
+				t.Fatal("回合结束应立即查询余额")
+			}
+			return results
+		}
+
+		first := finish()
+		time.Sleep(time.Minute)
+		last := finish()
+		if _, cmd := m.Update(agent.StreamDoneMsg{}); cmd != nil {
+			t.Fatal("重复结束事件不应再次刷新")
+		}
+		start := time.Now()
+		if _, cmd := m.Update(<-first); cmd != nil {
+			t.Fatal("上一轮延迟查询应已失效")
+		}
+		_, cmd := m.Update(<-last)
+		if time.Since(start) != 5*time.Minute || cmd == nil {
+			t.Fatal("最后一轮结束 5 分钟后应触发校准")
+		}
+		if _, ok := cmd().(balanceMsg); !ok {
+			t.Fatal("校准命令未返回余额回执")
+		}
+	})
 }
