@@ -66,6 +66,33 @@ func TestChatDragWheelAcrossInput(t *testing.T) {
 	}
 }
 
+func TestChatKeyCancelsOnlyActiveDrag(t *testing.T) {
+	t.Setenv("SSH_TTY", "test")
+	m := scrollSample(100, 30, 100)
+	y := m.metrics().bodyH - 1
+	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 1, Y: 2}))
+	m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: 8, Y: y}))
+	release := tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 8, Y: y}
+	p := mustModel(m.Update(tea.KeyPressMsg{Code: tea.KeyEsc}))
+	p = mustModel(p.Update(m.chatScroll.id))
+	p = mustModel(p.Update(release))
+	if p.chatDragging || p.selecting || !p.chatViewport.AtTop() || p.copyHint != "" {
+		t.Fatal("Esc 应取消拖选和自动滚动，随后松手不应复制")
+	}
+
+	key := tea.KeyPressMsg{Code: tea.KeyLeft}
+	m = mustModel(m.Update(release))
+	m = mustModel(m.Update(key))
+	if !m.selecting {
+		t.Fatal("普通按键不应清除已完成的选区")
+	}
+	m = mustModel(m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown, Y: 3}))
+	m = mustModel(m.Update(key))
+	if m.selecting {
+		t.Fatal("按键不应恢复已取消的选区")
+	}
+}
+
 func TestChatEdgeScroll(t *testing.T) {
 	t.Setenv("SSH_TTY", "test")
 	m := scrollSample(100, 30, 100)
@@ -105,9 +132,10 @@ func TestChatEdgeScroll(t *testing.T) {
 		}
 	}
 	for i := 0; i < 12; i++ {
-		m = mustModel(m.Update(m.chatScroll.id))
+		next, cmd = m.Update(m.chatScroll.id)
+		m = next.(model)
 	}
-	if !m.chatViewport.AtTop() || m.chatScroll.edge != 0 || m.selEnd.line != 0 {
+	if cmd != nil || !m.chatViewport.AtTop() || m.chatScroll.edge != 0 || m.selEnd.line != 0 {
 		t.Fatal("到达顶部应停止")
 	}
 }

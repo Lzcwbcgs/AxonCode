@@ -144,6 +144,7 @@ func (m *model) advanceChatScroll(id chatScrollTick) tea.Cmd {
 		y = layout.bodyH - 1
 	}
 	m.moveChatSelection(m.selEnd.col, y, layout)
+	// 即使终端漏报松手和失焦，到达边界后也不再安排下一次滚动。
 	if (step < 0 && v.AtTop()) || (step > 0 && v.AtBottom()) {
 		m.stopChatScroll()
 		return nil

@@ -840,6 +840,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.BlurMsg:
 		m.resetChatInteraction()
+		m.inputSelecting = false
 		m.inputDragging, m.scrollbarDragging = false, false
 		return m, nil
 
@@ -1097,7 +1098,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyPressMsg:
 		m.stopChatScroll()
-		m.chatDragging = false
+		if m.chatDragging {
+			m.chatDragging, m.selecting = false, false
+		}
 		if m.lspMenu != nil {
 			return m.lspKey(msg.String())
 		}

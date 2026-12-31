@@ -12,6 +12,21 @@ func (m model) mouseInputAt(col int) (x, y int) {
 	return inputGutterWidth + col, m.inputTextTopY()
 }
 
+func TestBlurClearsInputSelection(t *testing.T) {
+	m := mustModel(initModel().Update(tea.WindowSizeMsg{Width: 80, Height: 30}))
+	m.input.SetValue("hello world")
+	x, y := m.mouseInputAt(0)
+	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: y}))
+	m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x + 5, Y: y}))
+	if !m.inputSelecting || !m.inputDragging {
+		t.Fatal("失焦前应正在拖选输入文本")
+	}
+	m = mustModel(m.Update(tea.BlurMsg{}))
+	if m.inputSelecting || m.inputDragging || m.input.Value() != "hello world" {
+		t.Fatal("失焦应清除输入选区和拖拽状态，并保留输入内容")
+	}
+}
+
 // TestInputDragSelectsFragment 验证 #188 的部分选择:输入区拖拽选中一段 → 复制该片段;
 // 拖拽松手后保留高亮;随后单击一下(无拖动)→ 取消高亮(点一下取消)。
 func TestInputDragSelectsFragment(t *testing.T) {
