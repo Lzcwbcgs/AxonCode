@@ -374,7 +374,13 @@ createApp({
       const stick = force || !el || (el.scrollHeight - el.scrollTop - el.clientHeight < 80);
       this.$nextTick(() => {
         const e = this.$refs.msgList;
-        if (e && stick) e.scrollTop = e.scrollHeight;
+        if (!e || !stick) return;
+        e.scrollTop = e.scrollHeight;
+        // 长计划可能把本轮末尾的错误挤出视口。只在自动跟随时调整滚动位置。
+        if (this.status === 'error' && (this.plan.length || this.step.length)) {
+          const last = e.querySelector('.chat-plan')?.previousElementSibling;
+          if (last?.classList.contains('error')) last.scrollIntoView({ block: 'nearest' });
+        }
       });
     },
     onKey(e) {
@@ -547,6 +553,16 @@ createApp({
       });
       if (lines.length) this.messages.push({ role: 'ask-record', content: lines.join('\n\n') });
     },
+    clearAsk() {
+      this.askPending = null;
+      this.askRequestId = 0;
+      this.askSel = [];
+      this.askCustom = [];
+    },
+    clearPendingRequests() {
+      this.reviewPending = null;
+      this.clearAsk();
+    },
     async submitAsk() {
       const requestId = this.askRequestId;
       if (!requestId) return;
@@ -563,9 +579,7 @@ createApp({
       });
       const answer = JSON.stringify({ answers });
       this.pushAskRecord(questions, false); // 留痕:先于清空 askSel
-      this.askPending = null;
-      this.askSel = [];
-      this.askCustom = [];
+      this.clearAsk();
       await fetch('/api/ask-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -576,9 +590,7 @@ createApp({
       const requestId = this.askRequestId;
       if (!requestId) return;
       this.pushAskRecord(this.askPending, true); // 取消也留痕:先于清空 askSel
-      this.askPending = null;
-      this.askSel = [];
-      this.askCustom = [];
+      this.clearAsk();
       await fetch('/api/ask-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -726,7 +738,7 @@ createApp({
       this.workspace = s.workspace || '';
       this.reviewPending = s.reviewPending || null;
       this.askPending = (s.askQuestions && s.askQuestions.length) ? s.askQuestions : null;
-      this.askRequestId = s.askRequestId || 0;
+      this.askRequestId = this.askPending ? (s.askRequestId || 0) : 0;
       this.askSel = (this.askPending || []).map(q => (q.options || []).map(() => false));
       this.askCustom = (this.askPending || []).map(() => '');
       if (s.lang) this.lang = s.lang;
@@ -763,7 +775,7 @@ createApp({
           this.toolCalls = [];
           // usage 不清空:保留上一轮的上下文用量,直到本轮 usage 事件回来整份覆盖,
           // 避免流式期间「上下文」面板先跳成 "—" 再出现新值(与后端 hub.apply 同构)。
-          this.reviewPending = null;
+          this.clearPendingRequests();
           this.streaming = true;
           this.resetStreamIndices();
           // 状态行:开新一轮,起计时
@@ -844,8 +856,18 @@ createApp({
           break;
         case 'done':
         case 'error':
+        case 'interrupted':
           this.streaming = false;
           this.resetStreamIndices();
+          this.clearPendingRequests();
+          if (ev.kind === 'interrupted') this.queued = [];
+          // 下一条排队消息可能立即开始。错误留在失败回合末尾，重连或切换会话时随快照替换。
+          if (ev.kind === 'error' && ev.text?.trim()) {
+            const last = this.messages[this.messages.length - 1];
+            if (last?.role !== 'error' || last.content !== ev.text) {
+              this.messages.push({ role: 'error', content: ev.text });
+            }
+          }
           // 冻结本轮总耗时,状态切到 完成 / 出错
           if (this.turnStart) this.turnElapsed = Date.now() - this.turnStart;
           this.status = ev.kind === 'error' ? 'error' : 'idle';
@@ -863,25 +885,11 @@ createApp({
           this.askCustom = (ev.questions || []).map(() => '');
           break;
         case 'ask_resolved':
-          this.askPending = null;
-          this.askRequestId = 0;
-          this.askSel = [];
-          this.askCustom = [];
+          this.clearAsk();
           break;
         case 'queued':
           // 流式/压缩中排队待发送列表整份覆盖(空 = 队列已清空),展示在输入框上方(issue #161)
           this.queued = ev.queued || [];
-          break;
-        case 'interrupted':
-          this.streaming = false;
-          this.resetStreamIndices();
-          this.reviewPending = null;
-          this.askPending = null;
-          this.askRequestId = 0;
-          this.askSel = [];
-          this.queued = [];
-          if (this.turnStart) this.turnElapsed = Date.now() - this.turnStart;
-          this.status = 'idle';
           break;
         case 'notice':
           this.showToast(ev.text || '');
@@ -926,7 +934,7 @@ createApp({
           this.step = [];
           this.toolCalls = [];
           this.usage = null;
-          this.reviewPending = null;
+          this.clearPendingRequests();
           this.streaming = false;
           this.resetStreamIndices();
           this.queued = [];

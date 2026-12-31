@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
+const { rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -51,17 +52,60 @@ async function checkMessages() {
     if (el.children.length || el.textContent !== raw) throw Error(el.innerHTML);
     lib[method] = original;
   }
+  const text = '<b>Service unavailable</b> & **retry**';
+  send('delta', { kind: 'user_message', text: 'first' });
+  send('delta', { kind: 'queued', queued: ['retry'] });
+  send('delta', { kind: 'review_request', requestId: 1, name: 'test' });
+  await Vue.nextTick();
+  if (!document.querySelector('.review-mask')) throw Error('missing review');
+  for (let i = 0; i < 2; i++) {
+    send('delta', { kind: 'error', text });
+    await Vue.nextTick();
+  }
+  const errors = document.querySelectorAll('.stream-error');
+  if (errors.length !== 1 || errors[0].children.length || errors[0].textContent !== text ||
+      document.querySelector('.review-mask')) throw Error('expected a single plain-text error');
+  const input = document.querySelector('textarea');
+  if (!input || input.disabled || input.readOnly) throw Error('input unavailable after error');
+  send('delta', { kind: 'sessions', sessions: [] });
+  send('delta', { kind: 'queued', queued: [] });
+  send('delta', { kind: 'user_message', text: 'retry' });
+  send('delta', { kind: 'token', text: 'ok' });
+  send('delta', { kind: 'done' });
+  await Vue.nextTick();
+  const error = document.querySelector('.stream-error');
+  if (error?.textContent !== text || error.children.length ||
+      error.closest('.msg')?.nextElementSibling?.querySelector('.user-text')?.textContent !== 'retry')
+    throw Error('expected plain-text error before queued turn');
+  send('snapshot', { messages: [] });
+  await Vue.nextTick();
+  if (document.querySelector('.stream-error')) throw Error('stale error after reconnect');
+  send('delta', { kind: 'user_message', text: 'long plan' });
+  send('delta', { kind: 'plan', plan: Array.from({ length: 100 }, (_, id) => ({ id, title: 'task' })) });
+  await Vue.nextTick();
+  const list = document.querySelector('.messages');
+  list.scrollTop = list.scrollHeight;
+  send('delta', { kind: 'error', text: 'plan failed' });
+  await Vue.nextTick();
+  const rect = document.querySelector('.stream-error').getBoundingClientRect();
+  const viewport = list.getBoundingClientRect();
+  // scrollTop rounds to physical pixels while DOMRect retains fractional coordinates.
+  if (rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1) throw Error('long plan hides error');
+  list.scrollTop = 0;
+  send('delta', { kind: 'error', text: 'retry failed' });
+  await Vue.nextTick();
+  if (list.scrollTop !== 0) throw Error('error moved a reader away from history');
   document.body.textContent = 'checks passed';
 }
 
-test('offline Markdown for live, history and ask messages', t => {
+test('offline Markdown for messages and plain text for stream errors', t => {
   const chrome = process.env.CHROME_BIN || ({
     win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   }[process.platform] || '/usr/bin/google-chrome');
   if (!existsSync(chrome)) return t.skip('Set CHROME_BIN to run browser checks');
   const dir = mkdtempSync(join(tmpdir(), 'axon-web-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   cpSync(assets, dir, { recursive: true });
   const file = join(dir, 'index.html');
   writeFileSync(file, page.replace('<head>', `<head>
