@@ -69,18 +69,20 @@ func applySelectionHighlight(wrapped string, a, b cellPos, width int) string {
 	if width <= 0 {
 		return wrapped
 	}
-	start, end := orderSel(a, b)
-
 	lines := strings.Split(wrapped, "\n")
-	for i := start.line; i <= end.line && i < len(lines); i++ {
-		if i < 0 {
-			continue
-		}
+	highlightLines(lines, 0, a, b, width)
+	return strings.Join(lines, "\n")
+}
+
+// 只处理可见行与选区的交集。保留绝对行号，避免跨屏时把可见首行当成选区首行。
+func highlightLines(lines []string, offset int, a, b cellPos, width int) {
+	start, end := orderSel(a, b)
+	for i := max(start.line, offset); i <= end.line && i < offset+len(lines); i++ {
 		left, right := selRange(i, start, end, width)
 		if left >= right {
 			continue
 		}
-		line := lines[i]
+		line := lines[i-offset]
 		// pad 短行,让矩形高亮在空白处也可见(整行连续段尤其需要)
 		if cur := ansi.StringWidth(line); cur < width {
 			line += strings.Repeat(" ", width-cur)
@@ -91,9 +93,8 @@ func applySelectionHighlight(wrapped string, a, b cellPos, width int) string {
 		// 去掉内部 SGR 后整段都是反色实心块(编辑器式选区),前面补一个 reset 防 pre 的颜色渗进来。
 		mid := ansi.Strip(ansi.Cut(line, left, right))
 		post := ansi.Cut(line, right, width)
-		lines[i] = pre + ansiResetAll + ansiReverseOn + mid + ansiReverseOff + post
+		lines[i-offset] = pre + ansiResetAll + ansiReverseOn + mid + ansiReverseOff + post
 	}
-	return strings.Join(lines, "\n")
 }
 
 // extractSelectionText 按流式选区抠纯文本(去 ANSI、去左侧色条前缀、trim 行尾空格)。

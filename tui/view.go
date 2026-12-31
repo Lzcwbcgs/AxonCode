@@ -12,6 +12,7 @@ import (
 func (m model) wrapView(content string) tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
+	v.ReportFocus = true
 	v.MouseMode = tea.MouseModeCellMotion
 	// 鼠标穿透模式：关掉鼠标捕获，让终端原生处理右键粘贴与文字选择（F2 切换）。
 	if m.mousePassthrough || m.showSetup || m.showMcpAdd || m.showSkillAdd || m.showWebConfig {
@@ -188,6 +189,9 @@ func (m model) View() tea.View {
 	}
 	if len(chatLines) > mtr.bodyH {
 		chatLines = chatLines[:mtr.bodyH]
+	}
+	if m.selecting && m.selAnchor != m.selEnd {
+		highlightLines(chatLines, m.chatViewport.YOffset(), m.selAnchor, m.selEnd, mtr.chatW)
 	}
 	sbDivs := m.scrollbarDividers(mtr.bodyH)
 

@@ -88,6 +88,7 @@ func (m model) project(u app.Update) (tea.Model, tea.Cmd) {
 			m.plan = &planState{items: u.State.Plan, phases: u.State.Phases}
 		}
 		if m.initialized || len(m.history) > 0 {
+			m.resetChatInteraction()
 			m.chatContent.Reset()
 			rebuildChatFromHistory(m.chatContent, m.history)
 			if len(m.history) == 0 {
