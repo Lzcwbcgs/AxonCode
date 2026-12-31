@@ -1,12 +1,17 @@
 package tui
 
 import (
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"axoncode/agent"
+	"axoncode/runner"
 
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 )
 
 // 带 key 的 model:balanceProbeCmd 只在有 key + base_url 时才返回非 nil,
@@ -57,44 +62,102 @@ func TestBalanceSettleTickDroppedWhenStale(t *testing.T) {
 	}
 }
 
-// 连续 N 轮只应留下最后一口钟:模拟每轮 balanceGen++ 后,
-// 只有最新代数的 tick 会真的探测,之前的全部丢弃。
-func TestBalanceSettleDebounceAcrossTurns(t *testing.T) {
+func TestBalanceStreamDoneWithoutKey(t *testing.T) {
 	m := balanceTestModel()
-
-	const turns = 20
-	var gens []int
-	for i := 0; i < turns; i++ {
-		m.balanceGen++ // 对应 StreamDoneMsg 里的自增
-		gens = append(gens, m.balanceGen)
-	}
-
-	fired := 0
-	for _, g := range gens { // 所有轮次挂的钟都到点
-		if _, cmd := m.Update(balanceSettleTickMsg{gen: g}); cmd != nil {
-			fired++
-		}
-	}
-	t.Logf("连聊 %d 轮 → 挂了 %d 口钟,实际触发探测 %d 次", turns, len(gens), fired)
-	if fired != 1 {
-		t.Errorf("❌ 连聊 %d 轮应只有最后一口钟触发探测,实际触发 %d 次", turns, fired)
+	m.models.Flash.APIKey = ""
+	m.turn = &runner.Turn{}
+	if _, cmd := m.Update(agent.StreamDoneMsg{}); cmd != nil {
+		t.Fatal("无密钥时不应安排余额查询或延迟校准")
 	}
 }
 
-// 每轮回答结束(StreamDoneMsg)应推进代数,否则防抖无从谈起。
-// 这里只锁「代数会变」这个契约,不跑整条 StreamDone 路径(依赖太重)。
-func TestBalanceGenAdvancesPerTurn(t *testing.T) {
+// 重复结束事件由 turn == nil 的守卫拦截，与不同回合之间的延迟查询防抖分开验证。
+func TestBalanceIgnoresDuplicateStreamDone(t *testing.T) {
 	m := balanceTestModel()
-	before := m.balanceGen
-	m.balanceGen++ // StreamDoneMsg 中的自增
-	if m.balanceGen == before {
-		t.Error("❌ 每轮结束必须推进 balanceGen,否则旧钟无法被识别为过期")
+	m.turn = &runner.Turn{}
+	m = mustModel(m.Update(agent.StreamDoneMsg{}))
+	if m.turn != nil {
+		t.Fatal("首次结束事件应清除当前回合")
 	}
-	// 新钟应被接受,紧邻的旧钟应被丢弃
-	if _, cmd := m.Update(balanceSettleTickMsg{gen: before}); cmd != nil {
-		t.Error("❌ 上一轮的钟应已过期")
+	next, cmd := m.Update(agent.StreamDoneMsg{})
+	if cmd != nil || next.(model).balanceGen != m.balanceGen {
+		t.Fatal("重复结束事件不应发出命令或使已安排的校准失效")
 	}
-	if _, cmd := m.Update(balanceSettleTickMsg{gen: m.balanceGen}); cmd == nil {
-		t.Error("❌ 当前轮的钟应触发探测")
-	}
+}
+
+// 测试供应商不支持余额查询，会立即返回 balanceMsg，不访问网络。
+func TestBalanceSettleDebounceAcrossTurns(t *testing.T) {
+	// synctest 在所有协程都阻塞时自动推进虚拟时钟，因此可精确断言 0 和 5 分钟。
+	synctest.Test(t, func(t *testing.T) {
+		m := balanceTestModel()
+		type result struct {
+			msg   tea.Msg
+			delay time.Duration
+		}
+		var wg sync.WaitGroup
+		finish := func() []result {
+			t.Helper()
+			m.turn = &runner.Turn{}
+			m.streaming = true
+			start := time.Now()
+			next, cmd := m.Update(agent.StreamDoneMsg{})
+			m = next.(model)
+			if cmd == nil {
+				t.Fatal("回合结束未发出余额查询")
+			}
+			batch, ok := cmd().(tea.BatchMsg)
+			if !ok {
+				t.Fatal("应同时安排即时查询和延迟校准")
+			}
+			results := make([]result, len(batch))
+			for i, run := range batch {
+				wg.Go(func() {
+					msg := run()
+					// 在命令返回时计时，避免第二轮开始后才读取第一轮结果造成偏差。
+					results[i] = result{msg, time.Since(start)}
+				})
+			}
+			return results
+		}
+
+		check := func(results []result) balanceSettleTickMsg {
+			t.Helper()
+			var tick balanceSettleTickMsg
+			var probes, ticks int
+			for _, r := range results {
+				switch msg := r.msg.(type) {
+				case balanceMsg:
+					probes++
+					if r.delay != 0 {
+						t.Errorf("即时余额查询延迟了 %v", r.delay)
+					}
+				case balanceSettleTickMsg:
+					ticks++
+					tick = msg
+					if r.delay != 5*time.Minute {
+						t.Errorf("校准在 %v 后触发，期望 5 分钟", r.delay)
+					}
+				}
+			}
+			if probes != 1 || ticks != 1 {
+				t.Fatalf("每轮应各有一次即时查询和延迟校准，收到 %d 和 %d 次", probes, ticks)
+			}
+			return tick
+		}
+
+		first := finish()
+		time.Sleep(time.Minute)
+		last := finish()
+		wg.Wait()
+		if _, cmd := m.Update(check(first)); cmd != nil {
+			t.Fatal("上一轮延迟查询应已失效")
+		}
+		_, cmd := m.Update(check(last))
+		if cmd == nil {
+			t.Fatal("最后一轮结束 5 分钟后应触发校准")
+		}
+		if _, ok := cmd().(balanceMsg); !ok {
+			t.Fatal("校准命令未返回余额回执")
+		}
+	})
 }
