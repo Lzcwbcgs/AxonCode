@@ -99,6 +99,32 @@ func TestBuildCustomConfigName(t *testing.T) {
 	}
 }
 
+func TestBuildCustomConfigMaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{"0", 0},
+		{"2048", 2048},
+		{"", config.CustomDefaultMaxTokens},
+		{"-1", config.CustomDefaultMaxTokens},
+		{"invalid", config.CustomDefaultMaxTokens},
+	} {
+		cfg, _, errMsg := fillCustomFields(map[int]string{
+			fCustomFlashBaseURL:   "https://example.com/v1",
+			fCustomFlashModel:     "test",
+			fCustomFlashMaxTokens: tc.input,
+			fCustomProMaxTokens:   tc.input,
+		}).buildCustomConfig()
+		if errMsg != "" {
+			t.Fatalf("max_tokens=%q: %s", tc.input, errMsg)
+		}
+		if cfg.Flash.MaxTokens != tc.want || cfg.Pro.MaxTokens != tc.want {
+			t.Errorf("max_tokens=%q: Flash=%d Pro=%d, want %d", tc.input, cfg.Flash.MaxTokens, cfg.Pro.MaxTokens, tc.want)
+		}
+	}
+}
+
 // savedCfg 造一份可辨识的自定义供应商配置。
 func savedCfg(tag string) *config.Config {
 	return &config.Config{
@@ -108,8 +134,7 @@ func savedCfg(tag string) *config.Config {
 		},
 		Pro: config.ModelEntry{
 			BaseURL: "https://" + tag + ".example/v1", Model: tag + "-large", APIKey: "sk-" + tag,
-			// MaxTokens 故意留 0(未设,走模型默认)—— 预填时该字段应留空,而不是填个凭空的数字。
-			ContextWindow: 131072,
+			MaxTokens: 0, ContextWindow: 131072,
 		},
 	}
 }
@@ -189,7 +214,7 @@ func TestSetupFormRouting(t *testing.T) {
 }
 
 // TestPrefillSavedProvider 验证二次修改的闭环:选中已存的自定义 → Enter 预填 →
-// 不改任何字段直接构造,得到的配置与存档一致(名字也还是原名,即覆盖同一个槽)。
+// 只改 API Key 后,其余字段与存档一致(包括显式的 max_tokens: 0)。
 func TestPrefillSavedProvider(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())
@@ -210,14 +235,14 @@ func TestPrefillSavedProvider(t *testing.T) {
 	if m.setupStep != 1 || len(m.setupCustomFields) != len(setupCustomFieldDefs) {
 		t.Fatalf("应进入第二步并铺好表单, step=%d fields=%d", m.setupStep, len(m.setupCustomFields))
 	}
-	// Pro.MaxTokens 存档里是 0(未设)→ 预填应留空,不该凭空写个数字。
-	if got := m.setupCustomFields[fCustomProMaxTokens].Value(); got != "" {
-		t.Fatalf("未设的 max_tokens 应预填为空, got %q", got)
+	if got := m.setupCustomFields[fCustomProMaxTokens].Value(); got != "0" {
+		t.Errorf("显式的 max_tokens: 0 应预填为 0, got %q", got)
 	}
 
+	m.setupCustomFields[fCustomProAPIKey].SetValue("updated-key")
 	cfg, name, errMsg := m.buildCustomConfig()
 	if errMsg != "" {
-		t.Fatalf("预填后不改动应能直接保存, err=%q", errMsg)
+		t.Fatalf("只改 API Key 应能保存, err=%q", errMsg)
 	}
 	if name != "openrouter" {
 		t.Fatalf("名字应预填为原名(覆盖同槽), got %q", name)
@@ -225,11 +250,8 @@ func TestPrefillSavedProvider(t *testing.T) {
 	if cfg.Flash != orig.Flash {
 		t.Fatalf("flash 应原样回填\nwant %+v\ngot  %+v", orig.Flash, cfg.Flash)
 	}
-	// pro 的 max_tokens 留空 → 落到通用默认(而不是继承 flash 的 4096)。
-	if cfg.Pro.MaxTokens != config.CustomDefaultMaxTokens {
-		t.Fatalf("留空的 max_tokens 应取通用默认 %d, got %d", config.CustomDefaultMaxTokens, cfg.Pro.MaxTokens)
-	}
-	if cfg.Pro.BaseURL != orig.Pro.BaseURL || cfg.Pro.Model != orig.Pro.Model || cfg.Pro.ContextWindow != orig.Pro.ContextWindow {
+	orig.Pro.APIKey = "updated-key"
+	if cfg.Pro != orig.Pro {
 		t.Fatalf("pro 其余字段应原样回填\nwant %+v\ngot  %+v", orig.Pro, cfg.Pro)
 	}
 }
