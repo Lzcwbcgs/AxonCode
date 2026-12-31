@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -70,46 +71,89 @@ func TestBalanceStreamDoneWithoutKey(t *testing.T) {
 	}
 }
 
-// 运行实际回合结束命令。测试供应商不支持余额查询，会立即返回 balanceMsg，不访问网络。
+// 重复结束事件由 turn == nil 的守卫拦截，与不同回合之间的延迟查询防抖分开验证。
+func TestBalanceIgnoresDuplicateStreamDone(t *testing.T) {
+	m := balanceTestModel()
+	m.turn = &runner.Turn{}
+	m = mustModel(m.Update(agent.StreamDoneMsg{}))
+	if m.turn != nil {
+		t.Fatal("首次结束事件应清除当前回合")
+	}
+	next, cmd := m.Update(agent.StreamDoneMsg{})
+	if cmd != nil || next.(model).balanceGen != m.balanceGen {
+		t.Fatal("重复结束事件不应发出命令或使已安排的校准失效")
+	}
+}
+
+// 测试供应商不支持余额查询，会立即返回 balanceMsg，不访问网络。
 func TestBalanceSettleDebounceAcrossTurns(t *testing.T) {
+	// synctest 在所有协程都阻塞时自动推进虚拟时钟，因此可精确断言 0 和 5 分钟。
 	synctest.Test(t, func(t *testing.T) {
 		m := balanceTestModel()
-		finish := func() <-chan tea.Msg {
+		type result struct {
+			msg   tea.Msg
+			delay time.Duration
+		}
+		var wg sync.WaitGroup
+		finish := func() []result {
 			t.Helper()
 			m.turn = &runner.Turn{}
 			m.streaming = true
+			start := time.Now()
 			next, cmd := m.Update(agent.StreamDoneMsg{})
 			m = next.(model)
 			if cmd == nil {
 				t.Fatal("回合结束未发出余额查询")
 			}
 			batch, ok := cmd().(tea.BatchMsg)
-			if !ok || len(batch) != 2 {
+			if !ok {
 				t.Fatal("应同时安排即时查询和延迟校准")
 			}
-			results := make(chan tea.Msg, len(batch))
-			start := time.Now()
-			for _, run := range batch {
-				go func() { results <- run() }()
-			}
-			if _, ok := (<-results).(balanceMsg); !ok || time.Since(start) != 0 {
-				t.Fatal("回合结束应立即查询余额")
+			results := make([]result, len(batch))
+			for i, run := range batch {
+				wg.Go(func() {
+					msg := run()
+					// 在命令返回时计时，避免第二轮开始后才读取第一轮结果造成偏差。
+					results[i] = result{msg, time.Since(start)}
+				})
 			}
 			return results
+		}
+
+		check := func(results []result) balanceSettleTickMsg {
+			t.Helper()
+			var tick balanceSettleTickMsg
+			var probes, ticks int
+			for _, r := range results {
+				switch msg := r.msg.(type) {
+				case balanceMsg:
+					probes++
+					if r.delay != 0 {
+						t.Errorf("即时余额查询延迟了 %v", r.delay)
+					}
+				case balanceSettleTickMsg:
+					ticks++
+					tick = msg
+					if r.delay != 5*time.Minute {
+						t.Errorf("校准在 %v 后触发，期望 5 分钟", r.delay)
+					}
+				}
+			}
+			if probes != 1 || ticks != 1 {
+				t.Fatalf("每轮应各有一次即时查询和延迟校准，收到 %d 和 %d 次", probes, ticks)
+			}
+			return tick
 		}
 
 		first := finish()
 		time.Sleep(time.Minute)
 		last := finish()
-		if _, cmd := m.Update(agent.StreamDoneMsg{}); cmd != nil {
-			t.Fatal("重复结束事件不应再次刷新")
-		}
-		start := time.Now()
-		if _, cmd := m.Update(<-first); cmd != nil {
+		wg.Wait()
+		if _, cmd := m.Update(check(first)); cmd != nil {
 			t.Fatal("上一轮延迟查询应已失效")
 		}
-		_, cmd := m.Update(<-last)
-		if time.Since(start) != 5*time.Minute || cmd == nil {
+		_, cmd := m.Update(check(last))
+		if cmd == nil {
 			t.Fatal("最后一轮结束 5 分钟后应触发校准")
 		}
 		if _, ok := cmd().(balanceMsg); !ok {
