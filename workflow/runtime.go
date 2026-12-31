@@ -25,6 +25,56 @@ type batchResult struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// runAgent 是串行和并行步骤唯一的缓存入口。旧条目也必须符合当前调用的
+// schema，校验失败按未命中处理，只有成功重算后才覆盖旧值。
+func runAgent(ctx context.Context, seq int, payload string, opts RunOptions, sem chan struct{}) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var call AgentCall
+	if err := json.Unmarshal([]byte(payload), &call); err != nil {
+		return "", fmt.Errorf("workflow: 参数解析失败: %w", err)
+	}
+	validate, err := call.ResultValidator()
+	if err != nil {
+		return "", err
+	}
+	if opts.Results != nil {
+		if cached, ok := opts.Results.Get(seq); ok && validate(cached) == nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return cached, nil
+		}
+	}
+	// 只有实际执行的并行任务占用并发槽。
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	result, err := opts.Executor.Agent(ctx, call)
+	if err != nil {
+		return "", err
+	}
+	if err := validate(result); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if opts.Results != nil {
+		opts.Results.Put(seq, result)
+	}
+	return result, nil
+}
+
 // runBatch 并发跑一批 agent payload,保序返回结果。
 //
 // 并发只在本函数内的 worker goroutine 里发生(纯 Go 的 Executor.Agent);调用方(JS 线程)
@@ -38,50 +88,10 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 		wg.Add(1)
 		go func(i int, payload string) {
 			defer wg.Done()
-			seq := baseSeq + i
-			if err := ctx.Err(); err != nil {
-				results[i] = batchResult{Error: err.Error()}
-				return
-			}
-			// resume:命中缓存直接用,不占并发槽、不真跑(Get 需并发安全,见 ResultStore)。
-			if opts.Results != nil {
-				if r, ok := opts.Results.Get(seq); ok {
-					results[i] = batchResult{OK: true, Result: r}
-					return
-				}
-			}
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				results[i] = batchResult{Error: ctx.Err().Error()}
-				return
-			}
-			defer func() { <-sem }()
-			if err := ctx.Err(); err != nil {
-				results[i] = batchResult{Error: err.Error()}
-				return
-			}
-
-			var call AgentCall
-			if err := json.Unmarshal([]byte(payload), &call); err != nil {
-				results[i] = batchResult{Error: "参数解析失败: " + err.Error()}
-				return
-			}
-			if err := ctx.Err(); err != nil {
-				results[i] = batchResult{Error: err.Error()}
-				return
-			}
-			res, err := opts.Executor.Agent(ctx, call)
+			res, err := runAgent(ctx, baseSeq+i, payload, opts, sem)
 			if err != nil {
 				results[i] = batchResult{Error: err.Error()}
 				return
-			}
-			if err := ctx.Err(); err != nil {
-				results[i] = batchResult{Error: err.Error()}
-				return
-			}
-			if opts.Results != nil {
-				opts.Results.Put(seq, res)
 			}
 			results[i] = batchResult{OK: true, Result: res}
 		}(i, p)
@@ -257,30 +267,12 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions, budge
 		}
 		s := seq
 		seq++
-		// resume:命中缓存直接返回,不真跑。
-		if opts.Results != nil {
-			if r, ok := opts.Results.Get(s); ok {
-				return this.Context().NewString(r), nil
-			}
-		}
-		var call AgentCall
-		if err := json.Unmarshal([]byte(args[0].String()), &call); err != nil {
-			return nil, fmt.Errorf("__agentSync: 参数解析失败: %w", err)
-		}
+		payload := args[0].String()
 		budget.pause()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		result, err := opts.Executor.Agent(ctx, call)
+		result, err := runAgent(ctx, s, payload, opts, nil)
 		budget.resume()
 		if err != nil {
-			return nil, err // → JS 异常 → agent() 的 rejected promise
-		}
-		if err := ctx.Err(); err != nil {
 			return nil, err
-		}
-		if opts.Results != nil {
-			opts.Results.Put(s, result)
 		}
 		return this.Context().NewString(result), nil
 	})

@@ -297,7 +297,7 @@ func runWorkflowEmitting(
 		id := prog.start(phaseName, label, modelTag)
 
 		// schema 不再拼进 prompt:它作为 structured_output 工具的参数下发(见 runSubAgent),
-		// 模型通过调用该工具交结果 → 天生合法 JSON。注意用 HasSchema():没声明 schema 的步骤
+		// 工具参数由子 agent 校验。注意用 HasSchema():没声明 schema 的步骤
 		// (如最终汇总)不能误判成有 schema,否则会被塞个 structured_output 工具、把 markdown 裹成 JSON。
 		var schema json.RawMessage
 		if call.HasSchema() {
@@ -313,8 +313,7 @@ func runWorkflowEmitting(
 			SkillCatalog: skillCatalog,
 			Mode:         mode,
 			Emit:         prog.emitMsg,
-			FullOutput:   true, // workflow 的 agent 要完整结果(报告/JSON/列表),不限 200 字
-			WantJSON:     call.HasSchema(),
+			FullOutput:   true,   // workflow 的 agent 要完整结果(报告/JSON/列表),不限 200 字
 			Schema:       schema, // 非空 → 注册 structured_output 工具,结果取自工具调用
 		})
 
@@ -327,11 +326,7 @@ func runWorkflowEmitting(
 		if res.Err != nil {
 			return "", res.Err
 		}
-		out := res.Summary
-		if call.HasSchema() {
-			out = extractJSONBlock(out)
-		}
-		return out, nil
+		return res.Summary, nil
 	})
 
 	// RunChild 由 JS 线程同步调用，序号在同一父脚本的重放中保持稳定。
@@ -514,7 +509,7 @@ func firstNonEmpty(a, b string) string {
 }
 
 // extractJSONBlock 从子 agent 文本里抠出 JSON:剥 ```json 围栏,再取首个 { / [ 到末个 } / ]。
-// 失败就原样返回(交给 JS 侧 JSON.parse 报错 → agent() reject)。
+// 独立 JSON 值必须完整校验，不能从截断的对象中再截取一个看似有效的前缀。
 func extractJSONBlock(s string) string {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "```") {
@@ -523,6 +518,9 @@ func extractJSONBlock(s string) string {
 		}
 		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
 		s = strings.TrimSpace(s)
+	}
+	if json.Valid([]byte(s)) || strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		return s
 	}
 	// 优先:从第一个 {/[ 起按括号深度切出第一个**配平**的 JSON 值(跳过字符串字面量与转义)。
 	// 这样「解释文字 {真正的 JSON} 后面又有含 } 的文字」也能正确取中间那段,而非贪婪跨块误取。

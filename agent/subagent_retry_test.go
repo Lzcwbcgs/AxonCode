@@ -84,7 +84,7 @@ func TestRunSubAgent_ShortOutputNotRetried(t *testing.T) {
 	}
 }
 
-// WantJSON 的 agent:第一轮返回 markdown(非 JSON)→ 应重试 → 第二轮返回合法 JSON。
+// 空 schema 仍要求合法 JSON：第一轮返回 markdown → 重试 → 第二轮返回合法 JSON。
 func TestRunSubAgent_JSONRetry(t *testing.T) {
 	orig := streamOnceFn
 	defer func() { streamOnceFn = orig }()
@@ -95,7 +95,7 @@ func TestRunSubAgent_JSONRetry(t *testing.T) {
 	}, &calls)
 
 	res := runSubAgent(context.Background(), subAgentInput{
-		Entry: ModelEntry{ContextWindow: 65536}, FullOutput: true, WantJSON: true,
+		Entry: ModelEntry{ContextWindow: 65536}, FullOutput: true, Schema: []byte(`{}`),
 		NodeID: "正确性审查", NodeTitle: "审查", Mode: AgentMode_Auto,
 	})
 	if calls != 2 {
@@ -106,20 +106,22 @@ func TestRunSubAgent_JSONRetry(t *testing.T) {
 	}
 }
 
-// WantJSON 的 agent 返回带 ```json 围栏的 JSON → extractJSONBlock 能剥出 → 视为合格,不重试。
+// 正文返回带 ```json 围栏的 JSON → extractJSONBlock 能剥出 → 视为合格,不重试。
 func TestRunSubAgent_JSONFencedAccepted(t *testing.T) {
 	orig := streamOnceFn
 	defer func() { streamOnceFn = orig }()
 	calls := 0
 	streamOnceFn = fakeStream([]string{"```json\n{\"findings\":[]}\n```"}, &calls)
 	res := runSubAgent(context.Background(), subAgentInput{
-		Entry: ModelEntry{ContextWindow: 65536}, FullOutput: false, WantJSON: true,
+		Entry: ModelEntry{ContextWindow: 65536}, Schema: []byte(`{}`),
 		NodeID: "审查", NodeTitle: "审查", Mode: AgentMode_Auto,
 	})
 	if calls != 1 {
 		t.Fatalf("带围栏的合法 JSON 不该重试,实际调用 %d 次", calls)
 	}
-	_ = res
+	if res.Err != nil || res.Summary != `{"findings":[]}` {
+		t.Fatalf("去除围栏后的结果 = %+v", res)
+	}
 }
 
 // 声明 schema 的 agent:模型【调用 structured_output 工具】交结果 → 结果取自工具 arguments(合法 JSON),
@@ -138,7 +140,7 @@ func TestRunSubAgent_StructuredOutputTool(t *testing.T) {
 	}
 
 	res := runSubAgent(context.Background(), subAgentInput{
-		Entry: ModelEntry{ContextWindow: 65536}, FullOutput: true, WantJSON: true,
+		Entry: ModelEntry{ContextWindow: 65536}, FullOutput: true,
 		Schema: []byte(`{"type":"object","required":["findings"],"properties":{"findings":{"type":"array"}}}`),
 		NodeID: "正确性审查", NodeTitle: "审查", Mode: AgentMode_Auto,
 	})
