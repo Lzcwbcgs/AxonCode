@@ -281,6 +281,44 @@ func TestWorkflowJournal_RemovedDuringRun(t *testing.T) {
 	}
 }
 
+func TestWorkflowJournal_RepairStructuredStep(t *testing.T) {
+	workflowTestHome(t)
+	workspace := t.TempDir()
+	script := &workflow.Script{Name: "repair", Source: `export default async function main() {
+  const result = await agent("check", {schema: {type:"object", required:["n"], properties:{n:{type:"integer"}}}});
+  throw new Error("interrupt after " + result.n);
+}`}
+	journal, _, persisted := openWorkflowJournal(workspace, script, nil)
+	if !persisted {
+		t.Fatal("journal was not persisted")
+	}
+	const old = `{"n":"old"}`
+	journal.Put(0, old)
+	var calls atomic.Int32
+	url := sseServer(t, func(w http.ResponseWriter, _ func(), _ <-chan struct{}) {
+		finish := "tool_calls"
+		if calls.Add(1) <= maxBadOutputRetries+1 {
+			finish = "length" // JSON 恰好完整也不能接受
+		}
+		fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"structured_output","arguments":"{\"n\":7}"}}]},"finish_reason":%q}]}`+"\n\ndata: [DONE]\n\n", finish)
+	})
+	cfg := ModelConfig{Flash: ModelEntry{BaseURL: url, Model: "test", ContextWindow: 65536}}
+	// 失败不覆盖旧条目，下一次重算成功后保留新值，再次续跑无需请求模型。
+	for i, want := range []string{old, `{"n":7}`, `{"n":7}`} {
+		_, err := runWorkflowWithProgress(t.Context(), cfg, AgentMode_Auto, workspace, "", script, nil, func(string) {}, func(Event) {})
+		if err == nil || (i > 0 && !strings.Contains(err.Error(), "interrupt after 7")) {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		reloaded, _, _ := openWorkflowJournal(workspace, script, nil)
+		if got, ok := reloaded.Get(0); !ok || got != want {
+			t.Fatalf("run %d: cached %q, want %q", i, got, want)
+		}
+	}
+	if calls.Load() != maxBadOutputRetries+2 {
+		t.Fatalf("model calls = %d", calls.Load())
+	}
+}
+
 func TestWorkflowJournal_InterruptedParallelCanResume(t *testing.T) {
 	workflowTestHome(t)
 	workspace := t.TempDir()

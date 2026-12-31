@@ -1671,6 +1671,10 @@ func streamAttempt(
 	if err := scanner.Err(); err != nil {
 		return contentBuilder.String(), reasoningBuilder.String(), nil, finishReason, lastUsage, err
 	}
+	// 正文只收到 [DONE] 也算正常完成；保留空值给未收到任何结束标记的 EOF。
+	if len(toolBuf) == 0 && sawDone && finishReason == "" {
+		finishReason = "stop"
+	}
 	if len(toolBuf) > 0 {
 		if unknownFinish != "" {
 			return contentBuilder.String(), reasoningBuilder.String(), nil, unknownFinish, lastUsage,

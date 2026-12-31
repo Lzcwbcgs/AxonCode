@@ -2,6 +2,7 @@ package agent
 
 import (
 	"axoncode/tools"
+	"axoncode/workflow"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,7 +43,7 @@ type subAgentInput struct {
 	WantJSON bool
 
 	// Schema 非空 → 注册一个 structured_output 工具(参数即此 schema),让子 agent 通过【调用工具】
-	// 提交结构化结果(结果取自工具调用的 arguments,天生合法 JSON),而不是把 JSON 写在正文里再解析。
+	// 提交结构化结果。工具参数和正文兜底都必须通过同一份 schema 校验。
 	// 这是对齐 Claude Code 的根本做法;WantJSON 的"校验正文+重试"退为模型不调工具时的兜底。
 	Schema json.RawMessage
 }
@@ -60,7 +61,7 @@ const maxSubAgentContinueRounds = 8
 
 // maxBadOutputRetries 是子 agent「输出不合格」时的最大重试次数。两类不合格:
 //  1. FullOutput 退化:空 / 只有 {}/[]/null;
-//  2. WantJSON(声明了 schema)却不是合法 JSON(返回了 markdown / 代码围栏 / 解释文字)。
+//  2. 结构化结果被截断、JSON 无效或不符合声明的 schema。
 //
 // 模型偶发不听话,重试一两次通常就好;有上限避免死循环。
 const maxBadOutputRetries = 2
@@ -98,6 +99,37 @@ func estimateConvoTokens(convo []ChatMessage) int {
 	return chars / 3
 }
 
+// structuredReply 只接受当轮完整的最终结果。普通调研工具仍交给正常的工具循环。
+func structuredReply(content string, calls []ToolCall, finish string, truncated bool, validate func(string) error) (string, bool, error) {
+	if truncated {
+		return "", false, fmt.Errorf("结构化输出因长度限制被截断")
+	}
+	if len(calls) == 0 {
+		if finish != "stop" {
+			return "", false, fmt.Errorf("结构化正文未正常结束 (finish_reason=%q)", finish)
+		}
+		value := extractJSONBlock(content)
+		return value, true, validate(value)
+	}
+	for _, tc := range calls {
+		if tc.Function.Name != "structured_output" {
+			continue
+		}
+		if len(calls) != 1 {
+			return "", false, fmt.Errorf("structured_output 必须单独提交一次")
+		}
+		// streamAttempt 已校验工具调用的结束标记，空值代表仅收到 [DONE]。
+		switch finish {
+		case "", "stop", "tool_calls", "function_call":
+		default:
+			return "", false, fmt.Errorf("structured_output 未正常结束 (finish_reason=%q)", finish)
+		}
+		value := tc.Function.Arguments
+		return value, true, validate(value)
+	}
+	return "", false, nil
+}
+
 // runSubAgent 执行单个 plan/task 节点。
 //
 // 行为:
@@ -108,6 +140,18 @@ func estimateConvoTokens(convo []ChatMessage) int {
 //   - 最终 assistant content 作为 Summary 返回;失败 → Err
 func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 	ctx = tools.WithFileVersions(ctx, new(tools.FileVersions))
+	var validate func(string) error
+	if len(in.Schema) > 0 || in.WantJSON {
+		schema := in.Schema
+		if len(schema) == 0 {
+			schema = json.RawMessage("true") // 只要求合法 JSON
+		}
+		var err error
+		validate, err = (workflow.AgentCall{Schema: schema}).ResultValidator()
+		if err != nil {
+			return subAgentResult{Err: err}
+		}
+	}
 	// 系统提示 = 与主 agent 共用的核心(身份+规则+workspace+skill)+ 子 agent 专属尾部。
 	// 共用核心逐字节一致 → 与主 agent / 同模型兄弟节点共享缓存前缀;同时子 agent 也拿到了
 	// 安全/模式规则和 skill 目录(LoadSkill 因此可用)。专属部分放尾部,只有它是 miss。
@@ -143,8 +187,6 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 
 	toolSpecs := buildSubAgentToolSpecs(in.Mode)
 	if len(in.Schema) > 0 {
-		// 把 schema 注册成一个工具:模型【调用它】来交结果,结果取自工具 arguments(天生合法 JSON),
-		// 而非在正文里写 JSON 再解析。这是结构化输出可靠的根本(forced-tool-call,非 prompt+parse)。
 		toolSpecs = append(toolSpecs, tools.OpenAIToolSpec{
 			Type: "function",
 			Function: tools.OpenAIFunctionSpec{
@@ -162,6 +204,10 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 		for range silent {
 		}
 		close(drained)
+	}()
+	defer func() {
+		close(silent)
+		<-drained
 	}()
 
 	// 上下文预算熔断:子 agent 不做压缩,convo 只增不减,读几个大文件就可能撑爆窗口。
@@ -191,29 +237,40 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 	for {
 		// 检查 context 是否取消(ESC/退出)
 		if ctx.Err() != nil {
-			close(silent)
-			<-drained
 			return subAgentResult{Err: ctx.Err()}
 		}
 		// 上下文预算熔断:超预算就停,避免脏失败(API 超长报错)和卡死时的 token 浪费。
 		if est := estimateConvoTokens(convo); est >= ctxBudget {
-			close(silent)
-			<-drained
 			return subAgentResult{Err: fmt.Errorf("子 agent [%s] 上下文超预算(~%d/%d tokens),中止", in.NodeID, est, ctxWin)}
 		}
 		// 不主动 strip reasoning:本轮锁定模型,thinking 模型仍正常回传,
 		// 非 thinking 模型忽略 history 里的 reasoning_content 字段(omitempty 已处理空值)。
-		content, reasoning, toolCalls, finishReason, _, err := streamOnceFn(
+		maxTokens := clampMaxTokens(in.Entry.MaxTokens, in.Entry.ContextWindow, convo)
+		content, reasoning, toolCalls, finishReason, usage, err := streamOnceFn(
 			ctx,
 			in.Entry.APIKey, in.Entry.BaseURL, in.Entry.Model,
-			convo, clampMaxTokens(in.Entry.MaxTokens, in.Entry.ContextWindow, convo), toolSpecs,
+			convo, maxTokens, toolSpecs,
 			in.Entry.ReasoningEffort, in.Entry.Thinking,
 			silent,
 		)
 		if err != nil {
-			close(silent)
-			<-drained
 			return subAgentResult{Err: err}
+		}
+
+		if validate != nil {
+			value, final, err := structuredReply(content, toolCalls, finishReason, streamTruncated(finishReason, usage, maxTokens), validate)
+			if err != nil {
+				if badOutputRetries >= maxBadOutputRetries {
+					return subAgentResult{Err: fmt.Errorf("子 agent [%s] 结构化输出失败: %w", in.NodeID, err)}
+				}
+				badOutputRetries++
+				// 不把残缺的工具调用写入历史，否则下一轮可能因参数无效或缺少工具响应而被拒绝。
+				convo = append(convo, ChatMessage{Role: "user", Content: "上次结构化输出不完整或不符合 schema。请缩短内容，单独调用一次 structured_output 重新提交完整结果。"})
+				continue
+			}
+			if final {
+				return subAgentResult{Summary: value}
+			}
 		}
 
 		// 必须把 reasoning_content 存进 history,thinking 模型下一轮要求原样回传。
@@ -245,48 +302,29 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 				continue
 			}
 			summary := strings.TrimSpace(report.String())
-			// 输出不合格 → 丢弃重来。两类:① FullOutput 退化(空/{}/[]/null);
-			// ② WantJSON 却不是合法 JSON(模型返回了 markdown / ``` 围栏 / 解释文字)。
-			bad := (in.FullOutput && isDegenerateOutput(summary)) ||
-				(in.WantJSON && !json.Valid([]byte(extractJSONBlock(summary))))
+			bad := in.FullOutput && isDegenerateOutput(summary)
 			if bad && badOutputRetries < maxBadOutputRetries {
 				badOutputRetries++
 				report.Reset()
 				prevWasLength = false
 				nudge := "你上一条回复无效(为空,或只有 \"{}\" / \"null\" / \"[]\")。请严格按任务要求输出完整的正文内容,不要只返回空对象,也不要再调用工具。"
-				if in.WantJSON {
-					// 声明了 schema 的步骤:正确方式是【调用 structured_output 工具】,而不是在正文写 JSON。
-					nudge = "你还没有用 `structured_output` 工具提交有效结果(把结果写在了正文 / 是 markdown / 为空)。请【现在调用 `structured_output` 工具】提交最终结果,参数须符合其 schema 且含实际内容,不要把结果写在正文里。"
-				}
 				convo = append(convo, ChatMessage{Role: "user", Content: nudge})
 				continue
 			}
-			// 重试用尽:非 JSON 的最终步退化 → 给明确说明,别把 {} 当结果交出去;
-			// JSON 仍不合法 → 原样返回(下游 JSON.parse 兜成 null,脚本应 `x?.findings || []` 防御)。
-			if bad && in.FullOutput && !in.WantJSON {
+			if bad {
 				summary = fmt.Sprintf("(子 agent [%s] 连续 %d 次只返回空结果,模型可能对该输入不稳定——建议换更强模型或缩小该步骤输入)", in.NodeID, badOutputRetries+1)
 			}
 			// 子 agent 完成,返回累积的全部 assistant 文本作为 summary(不止最后一轮)
-			close(silent)
-			<-drained
 			if summary == "" {
 				summary = "(子 agent 未给出明确结论)"
 			}
 			return subAgentResult{Summary: summary}
 		}
 
-		// 边界:若本轮 finishReason=="length" 且**带**工具调用,工具参数可能被截断成半个 JSON。
-		// 不特殊处理——executeTool 解析坏参数会失败、计入下方无进展断路器(maxNoProgressRounds)兜底,
-		// 不会卡死。这种「截断处恰好在工具调用中」的情况罕见。
 		roundProgress := false
-		structured := "" // 本轮若调用了 structured_output,捕获其 arguments 作为结构化结果
 		for _, tc := range toolCalls {
 			var result tools.ToolResult
 			switch {
-			case tc.Function.Name == "structured_output" && len(in.Schema) > 0:
-				// schema 结果由这个工具调用提交:arguments 即结果(API 按 schema 序列化,天生合法 JSON)。
-				structured = tc.Function.Arguments
-				result = tools.ToolResult{Output: "已收到结构化结果。", Success: true}
 			case tc.Function.Name == "UpdatePlanStatus":
 				// 子 agent 想自报状态,吞掉给 OK。scheduler 才是状态来源。
 				// 视为成功(进展),避免无进展断路器误伤纯状态上报。
@@ -300,21 +338,12 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 			convo = append(convo, toolResultMessage(tc, result.Output))
 		}
 
-		// 调用了 structured_output → 拿到结构化结果即终止(结果是合法 JSON,无需解析正文)。
-		if structured != "" {
-			close(silent)
-			<-drained
-			return subAgentResult{Summary: structured}
-		}
-
 		// 无进展断路器:本轮工具全失败则累加,任一成功则归零;连续卡死到上限就中止本节点。
 		if roundProgress {
 			noProgressRounds = 0
 		} else {
 			noProgressRounds++
 			if noProgressRounds >= maxNoProgressRounds {
-				close(silent)
-				<-drained
 				return subAgentResult{Err: fmt.Errorf("子 agent [%s] 连续 %d 轮工具调用均未成功,疑似卡死,中止", in.NodeID, maxNoProgressRounds)}
 			}
 		}

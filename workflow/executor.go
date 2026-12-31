@@ -6,7 +6,7 @@
 // 写的脚本可以直接放进 axoncode 的 workflow 目录运行。
 //
 // 设计要点:
-//   - 本包**不导入 axoncode 的任何业务包**(agent / tui …),只依赖 qjs + 标准库。
+//   - 本包**不导入 axoncode 的任何业务包**(agent / tui …)。
 //     真正干活的「跑一个子 agent」由调用方实现 Executor 注入,从根上杜绝 import 环。
 //   - JS 运行时用 github.com/fastschema/qjs(QuickJS 编译成 WASM、跑在 wazero 上,纯 Go
 //     无 cgo),脚本在 WASM 沙箱里执行,只能通过我们显式注入的几个函数触达外界。

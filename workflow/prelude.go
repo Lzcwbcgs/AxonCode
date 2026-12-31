@@ -35,7 +35,7 @@ const preludeJS = `
       label: opts.label || "",
       phase: opts.phase || g.__wfPhase || "",
       model: opts.model || "",
-      schema: opts.schema || null,
+      schema: opts.schema == null ? null : opts.schema,
       capabilities: opts.capabilities || null,
       max_tool_iters: opts.max_tool_iters || 0,
       max_tool_calls: opts.max_tool_calls || 0
@@ -48,7 +48,7 @@ const preludeJS = `
     opts = opts || {};
     return {
       __wfPayload: buildPayload(prompt, opts),
-      __wfSchema: !!opts.schema,
+      __wfSchema: opts.schema != null,
       then: function (onF, onR) {
         var p;
         try {

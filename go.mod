@@ -16,6 +16,7 @@ require (
 	github.com/getcharzp/onnxruntime_purego v1.24.0
 	github.com/gofrs/flock v0.13.1
 	github.com/odvcencio/gotreesitter v0.48.1
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/sourcegraph/jsonrpc2 v0.2.1
 	github.com/tetratelabs/wazero v1.9.0
 	github.com/tiktoken-go/tokenizer v0.7.0
