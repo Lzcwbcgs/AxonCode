@@ -226,7 +226,6 @@ createApp({
       queued: [],       // 流式/压缩中排队待发送的消息原文(FIFO),展示在输入框上方(issue #161)
       // 活动状态行(对齐 TUI 输入框上方那条):状态 / 实时耗时 / 工具调用
       status: 'idle',   // idle | thinking | streaming | tool | error
-      streamError: '',  // 本轮错误只显示在页面,不写入会话历史
       showThinking: false, // /thinking 偏好,由快照 / show_thinking 事件与 TUI 同步
       openThinkingIdx: -1, // 当前正在流式的 thinking 消息下标;-1 表示没有
       turnStart: 0,     // 本轮起始时间戳(ms)
@@ -375,7 +374,13 @@ createApp({
       const stick = force || !el || (el.scrollHeight - el.scrollTop - el.clientHeight < 80);
       this.$nextTick(() => {
         const e = this.$refs.msgList;
-        if (e && stick) e.scrollTop = e.scrollHeight;
+        if (!e || !stick) return;
+        e.scrollTop = e.scrollHeight;
+        // 长计划可能把本轮末尾的错误挤出视口。只在自动跟随时调整滚动位置。
+        if (this.status === 'error' && (this.plan.length || this.step.length)) {
+          const last = e.querySelector('.chat-plan')?.previousElementSibling;
+          if (last?.classList.contains('error')) last.scrollIntoView({ block: 'nearest' });
+        }
       });
     },
     onKey(e) {
@@ -720,7 +725,6 @@ createApp({
       this.toolCalls = s.toolCalls || [];
       this.usage = s.usage || null;
       this.streaming = !!s.streaming;
-      this.streamError = '';
       // 重连时无法还原精确起始时刻:streaming 则从现在起计,否则状态置 idle。
       if (this.streaming) {
         this.status = 'thinking';
@@ -772,7 +776,6 @@ createApp({
           // usage 不清空:保留上一轮的上下文用量,直到本轮 usage 事件回来整份覆盖,
           // 避免流式期间「上下文」面板先跳成 "—" 再出现新值(与后端 hub.apply 同构)。
           this.clearPendingRequests();
-          this.streamError = '';
           this.streaming = true;
           this.resetStreamIndices();
           // 状态行:开新一轮,起计时
@@ -858,7 +861,13 @@ createApp({
           this.resetStreamIndices();
           this.clearPendingRequests();
           if (ev.kind === 'interrupted') this.queued = [];
-          this.streamError = ev.kind === 'error' ? (ev.text || '') : '';
+          // 下一条排队消息可能立即开始。错误留在失败回合末尾，重连或切换会话时随快照替换。
+          if (ev.kind === 'error' && ev.text?.trim()) {
+            const last = this.messages[this.messages.length - 1];
+            if (last?.role !== 'error' || last.content !== ev.text) {
+              this.messages.push({ role: 'error', content: ev.text });
+            }
+          }
           // 冻结本轮总耗时,状态切到 完成 / 出错
           if (this.turnStart) this.turnElapsed = Date.now() - this.turnStart;
           this.status = ev.kind === 'error' ? 'error' : 'idle';
@@ -926,7 +935,6 @@ createApp({
           this.toolCalls = [];
           this.usage = null;
           this.clearPendingRequests();
-          this.streamError = '';
           this.streaming = false;
           this.resetStreamIndices();
           this.queued = [];

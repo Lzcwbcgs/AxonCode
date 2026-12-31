@@ -53,6 +53,8 @@ async function checkMessages() {
     lib[method] = original;
   }
   const text = '<b>Service unavailable</b> & **retry**';
+  send('delta', { kind: 'user_message', text: 'first' });
+  send('delta', { kind: 'queued', queued: ['retry'] });
   send('delta', { kind: 'review_request', requestId: 1, name: 'test' });
   await Vue.nextTick();
   if (!document.querySelector('.review-mask')) throw Error('missing review');
@@ -65,9 +67,34 @@ async function checkMessages() {
       document.querySelector('.review-mask')) throw Error('expected a single plain-text error');
   const input = document.querySelector('textarea');
   if (!input || input.disabled || input.readOnly) throw Error('input unavailable after error');
+  send('delta', { kind: 'sessions', sessions: [] });
+  send('delta', { kind: 'queued', queued: [] });
   send('delta', { kind: 'user_message', text: 'retry' });
+  send('delta', { kind: 'token', text: 'ok' });
+  send('delta', { kind: 'done' });
   await Vue.nextTick();
-  if (document.querySelector('.stream-error')) throw Error('stale error on next turn');
+  const error = document.querySelector('.stream-error');
+  if (error?.textContent !== text || error.children.length ||
+      error.closest('.msg')?.nextElementSibling?.querySelector('.user-text')?.textContent !== 'retry')
+    throw Error('expected plain-text error before queued turn');
+  send('snapshot', { messages: [] });
+  await Vue.nextTick();
+  if (document.querySelector('.stream-error')) throw Error('stale error after reconnect');
+  send('delta', { kind: 'user_message', text: 'long plan' });
+  send('delta', { kind: 'plan', plan: Array.from({ length: 100 }, (_, id) => ({ id, title: 'task' })) });
+  await Vue.nextTick();
+  const list = document.querySelector('.messages');
+  list.scrollTop = list.scrollHeight;
+  send('delta', { kind: 'error', text: 'plan failed' });
+  await Vue.nextTick();
+  const rect = document.querySelector('.stream-error').getBoundingClientRect();
+  const viewport = list.getBoundingClientRect();
+  // scrollTop rounds to physical pixels while DOMRect retains fractional coordinates.
+  if (rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1) throw Error('long plan hides error');
+  list.scrollTop = 0;
+  send('delta', { kind: 'error', text: 'retry failed' });
+  await Vue.nextTick();
+  if (list.scrollTop !== 0) throw Error('error moved a reader away from history');
   document.body.textContent = 'checks passed';
 }
 
