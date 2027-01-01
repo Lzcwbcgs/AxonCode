@@ -125,6 +125,7 @@ type model struct {
 	height    int
 
 	chatViewport viewport.Model
+	chatLines    []string // 与 viewport 共用已换行的只读内容，滚动只取可见部分
 	chatContent  *chatLog
 
 	input textarea.Model
@@ -273,6 +274,8 @@ type model struct {
 
 	// scrollbarDragging 表示左键正按在 chat 滚动条上拖动:MouseMotion 时把光标 Y 映射成滚动偏移。
 	scrollbarDragging bool
+	scrollbarGrip     int // 按下位置相对滑块顶端的行数
+	scrollbarStart    int // 记录按下时的精确偏移，防止行坐标量化导致跳动
 
 	// copyHint 复制成功后的临时提示("✓ 已复制"),叠在鼠标松开的位置 (copyHintX/Y),
 	// 1.5s 后由 copyHintClearMsg 清空。空串 = 不显示。
@@ -837,7 +840,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseWheelMsg:
 		// modal 期间忽略
-		if m.chatMouseBlocked() {
+		if m.chatMouseBlocked() || m.scrollbarDragging {
 			return m, nil
 		}
 		// 拖选期间即使指针越过输入框，滚轮仍归聊天区。
@@ -887,8 +890,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// 先判滚动条区:命中就进入拖拽态并按 Y 滚动,return —— 不落到选区逻辑。
 		if msg.X >= mtr.chatW && msg.X < mtr.chatW+scrollbarWidth && msg.Y >= chatTop && msg.Y < chatBottom {
-			m.scrollbarDragging = true
-			m.scrollChatToTrackRow(msg.Y, mtr.bodyH)
+			m.startScrollbar(msg.Y, mtr.bodyH)
 			return m, nil
 		}
 
@@ -928,8 +930,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mtr := m.metrics()
 		// 滚动条拖拽优先:正按在滚动条上 → 按光标 Y 滚动,return,不进选区逻辑。
 		if m.scrollbarDragging {
-			m.scrollChatToTrackRow(msg.Y, mtr.bodyH)
-			return m, nil
+			cmd := m.dragScrollbar(msg.Y, mtr.bodyH)
+			return m, cmd
 		}
 
 		// 输入框拖拽选择片段:把光标映射成输入可见行的 cellPos,只要落到与锚点不同的
@@ -963,8 +965,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Button != tea.MouseLeft {
 			return m, nil
 		}
-		// 滚动条拖拽松手:仅清除拖拽态,不做别的(不影响选区复制等)。
+		// 松手按最终坐标落位，不能假设终端发出了最后一次移动事件。
 		if m.scrollbarDragging {
+			m.chatViewport.SetYOffset(m.scrollbarTarget(msg.Y, m.metrics().bodyH))
+			m.stopChatScroll()
 			m.scrollbarDragging = false
 			return m, nil
 		}
@@ -3465,10 +3469,10 @@ func (m *model) refreshViewport() {
 	// 一个逻辑行,TotalLineCount 因此偏小,YOffset / 视口取行全部错位 ——
 	// 表现就是历史里"吃掉上一条对话",以及整帧行数对不上、聊天内容叠进输入区(issue #232)。
 	//
-	// padLinesToWidth 里早有一道同样的归一化(见 dashboard.go),但它作用在
-	// m.chatViewport.View() 的**输出**上:那时候行已经选错了,把字符洗干净也换不回正确的行。
-	m.chatViewport.SetContent(content)
-	if atBottom && !m.chatDragging {
+	// 在此一次拆行，滚动显示和复制共用同一份内容。
+	m.chatLines = strings.Split(content, "\n")
+	m.chatViewport.SetContentLines(m.chatLines)
+	if atBottom && !m.chatDragging && !m.scrollbarDragging {
 		m.chatViewport.GotoBottom()
 	}
 }

@@ -175,6 +175,29 @@ func (m model) layout() (leftW, vpH int) {
 	return mtr.chatW, mtr.maxBodyH
 }
 
+// 聊天内容已在 refreshViewport 里换行并清理控制字符。
+// 只复制可见行的字符串头，避免每帧让 viewport 和 Lip Gloss 重排再拆行。
+// 返回的切片独立于历史，选区反色不会修改缓存。
+func (m *model) visibleChatLines(layout frameMetrics) []string {
+	v := &m.chatViewport
+	rows := make([]string, layout.bodyH)
+	if v.XOffset() != 0 || v.TotalLineCount() != len(m.chatLines) {
+		copy(rows, strings.Split(v.View(), "\n"))
+	} else {
+		copy(rows, m.chatLines[min(v.YOffset(), len(m.chatLines)):])
+	}
+	padding := strings.Repeat(" ", layout.chatW)
+	for i, line := range rows {
+		w := lineDisplayWidth(line)
+		if w < layout.chatW {
+			rows[i] = line + padding[:layout.chatW-w]
+		} else if w > layout.chatW {
+			rows[i] = ansi.Cut(line, 0, layout.chatW)
+		}
+	}
+	return rows
+}
+
 func (m model) View() tea.View {
 	if m.width < 30 || m.height < 7 {
 		return m.wrapView(T("misc.terminal_too_small"))
@@ -183,14 +206,7 @@ func (m model) View() tea.View {
 	mtr := m.metrics()
 
 	// === 1. 聊天区（全宽 chatW × bodyH）+ 右侧轻量 1 列滚动条 ===
-	chatPadded := padLinesToWidth(m.chatViewport.View(), mtr.chatW)
-	chatLines := strings.Split(chatPadded, "\n")
-	for len(chatLines) < mtr.bodyH {
-		chatLines = append(chatLines, strings.Repeat(" ", mtr.chatW))
-	}
-	if len(chatLines) > mtr.bodyH {
-		chatLines = chatLines[:mtr.bodyH]
-	}
+	chatLines := m.visibleChatLines(mtr)
 	if m.selecting && m.selAnchor != m.selEnd {
 		highlightLines(chatLines, m.chatViewport.YOffset(), m.selAnchor, m.selEnd, mtr.chatW)
 	}
