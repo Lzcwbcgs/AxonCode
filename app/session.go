@@ -59,9 +59,7 @@ func (s *Service) load() {
 	if pin == "" {
 		pin = ModelPinDefault()
 	}
-	if !(pin == "flash" && s.cfg.Models.Flash.Model != "" || pin == "pro" && s.cfg.Models.Pro.Model != "") {
-		pin = "auto"
-	}
+	pin, _ = s.cfg.Models.Selected(pin)
 	s.state = State{History: h, Summary: summary, Pin: pin, Mode: s.state.Mode, Working: agent.NormalizeWorkingMode(mgr.LoadWorkingMode())}
 	s.state.Task = s.readTask()
 	if u := mgr.LoadUsage(); u != nil {
@@ -109,6 +107,8 @@ func (s *Service) change(op, id, title string) error {
 		if _, err := mgr.NewConversation(); err != nil {
 			return err
 		}
+		pin, _ := s.cfg.Models.Selected(ModelPinDefault())
+		mgr.SaveModelPin(pin)
 		agent.RefreshPreferences(s.cfg.Workspace)
 	case "switch":
 		if err := mgr.SwitchConversation(id); err != nil {
@@ -176,7 +176,7 @@ func (s *Service) SetControl(key, value string) error {
 	invalid := fmt.Errorf("invalid %s: %q", key, value)
 	switch key {
 	case "routing":
-		if value != "auto" && value != "flash" && value != "pro" {
+		if role, entry := s.cfg.Models.Selected(value); role != value || entry.Model == "" {
 			return invalid
 		}
 		s.state.Pin = value

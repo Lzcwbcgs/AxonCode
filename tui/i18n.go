@@ -333,30 +333,6 @@ var translations = map[string]map[Lang]string{
 		LangZH: "当前对话",
 		LangEN: "current",
 	},
-	"cmd.routerlistpro.desc": {
-		LangZH: "查看「升级 pro」的语义样板句",
-		LangEN: "List the sentence patterns that route to pro",
-	},
-	"cmd.routerlistflash.desc": {
-		LangZH: "查看「维持 flash」的语义样板句",
-		LangEN: "List the sentence patterns that keep flash",
-	},
-	"cmd.routeraddpro.desc": {
-		LangZH: "添加一条「升级 pro」的样板句",
-		LangEN: "Add a sentence pattern that routes to pro",
-	},
-	"cmd.routeraddflash.desc": {
-		LangZH: "添加一条「维持 flash」的样板句",
-		LangEN: "Add a sentence pattern that keeps flash",
-	},
-	"cmd.routerdeletepro.desc": {
-		LangZH: "删除一条「升级 pro」的样板句",
-		LangEN: "Remove a sentence pattern that routes to pro",
-	},
-	"cmd.routerdeleteflash.desc": {
-		LangZH: "删除一条「维持 flash」的样板句",
-		LangEN: "Remove a sentence pattern that keeps flash",
-	},
 	"cmd.help.desc": {
 		LangZH: "帮助",
 		LangEN: "Help",
@@ -373,7 +349,8 @@ var translations = map[string]map[Lang]string{
 			"- `/auto` — 切回全工具模式(默认)\n" +
 			"- `/review` — 切到审核模式(有副作用的操作需逐次确认)\n" +
 			"- `/mode` — 显示当前模式\n" +
-			"- `/config` — 重新配置 API key (覆盖 `~/.axoncode/model.yaml`)\n" +
+			"- `/model` — 选择模型，也可输入 `/model flash` 或 `/model pro`\n" +
+			"- `/config` — 配置供应商、模型和 API key (`~/.axoncode/model.yaml`)\n" +
 			"- `/provider` — 在已配置的供应商间快捷切换(`/provider [名字]`;配置存于 `~/.axoncode/provider.yaml`。自定义供应商可在 /config 里起名,多份配置各占一槽)\n" +
 			"- `/skills` — 列出可用 skill\n" +
 			"- `/skill-add` `/skill-delete` — 搜索安装 / 删除 skill\n" +
@@ -410,7 +387,8 @@ var translations = map[string]map[Lang]string{
 			"- `/auto` — Switch back to full-tools mode (default)\n" +
 			"- `/review` — Switch to review mode (confirm each operation with side effects)\n" +
 			"- `/mode` — Show current mode\n" +
-			"- `/config` — Reconfigure API key (overwrites `~/.axoncode/model.yaml`)\n" +
+			"- `/model` — Choose a model or enter `/model flash` or `/model pro`\n" +
+			"- `/config` — Configure providers, models and API keys (`~/.axoncode/model.yaml`)\n" +
 			"- `/provider` — Quick-switch between configured providers (`/provider [name]`; saved in `~/.axoncode/provider.yaml`. Name your custom providers in /config so each gets its own slot)\n" +
 			"- `/skills` — List available skills\n" +
 			"- `/skill-add` `/skill-delete` — Search-install / delete skills\n" +
@@ -465,32 +443,12 @@ var translations = map[string]map[Lang]string{
 		LangEN: "Unknown command: %s (type /help for help)",
 	},
 	"model.locked": {
-		LangZH: "已锁定 %s 模型（本会话不再自动路由，也不会被自动升级）。",
-		LangEN: "Locked to the %s model (no auto-routing or auto-upgrade this session).",
-	},
-	"model.unlocked": {
-		LangZH: "已切换为自动选择模型（按任务语义路由 flash/pro）。",
-		LangEN: "Switched to automatic model selection (routed flash/pro by task).",
-	},
-	"model.pin.global": {
-		LangZH: "已记为全局默认：之后新开的会话起手用 %s（已有会话仍按各自锁定的模型）。",
-		LangEN: "Saved as the global default — new conversations start with %s (existing ones keep their own).",
+		LangZH: "已选择 %s，新会话也将默认使用此模型。",
+		LangEN: "Selected %s and saved it as the default for new sessions.",
 	},
 	"model.modal.title": {
 		LangZH: "选择模型",
 		LangEN: "Select model",
-	},
-	"model.opt.auto": {
-		LangZH: "auto   — 按任务自动路由 flash / pro",
-		LangEN: "auto   — route flash / pro by task",
-	},
-	"model.opt.flash": {
-		LangZH: "flash  — 锁定 flash（快、省）",
-		LangEN: "flash  — pin flash (fast, cheap)",
-	},
-	"model.opt.pro": {
-		LangZH: "pro    — 锁定 pro（强、贵）",
-		LangEN: "pro    — pin pro (stronger, pricier)",
 	},
 	"model.footer": {
 		LangZH: "↑/↓ 选择 · Enter 确认 · Esc 取消",
@@ -498,8 +456,8 @@ var translations = map[string]map[Lang]string{
 	},
 	"cmd.lsp.desc": {LangZH: "管理语言服务器版本", LangEN: "Manage language server versions"},
 	"cmd.model.desc": {
-		LangZH: "锁定/自动选择模型 (auto|flash|pro)",
-		LangEN: "Pin/auto-select model (auto|flash|pro)",
+		LangZH: "选择模型 (flash|pro)",
+		LangEN: "Select model (flash|pro)",
 	},
 	"cmd.reasoning.desc": {
 		LangZH: "设置 thinking / reasoning_effort(per-role,空值不发)",
@@ -518,7 +476,7 @@ var translations = map[string]map[Lang]string{
 	// 注:section() 会 strings.ToUpper(title) — 对英文是大写化,对中文是 no-op,两边都能用。
 	"panel.vendor":    {LangZH: "模型厂商", LangEN: "Vendor"},
 	"panel.workspace": {LangZH: "工作区", LangEN: "Workspace"},
-	"panel.routing":   {LangZH: "模型路由", LangEN: "Routing"},
+	"panel.routing":   {LangZH: "模型选择", LangEN: "Model selection"},
 	"panel.curmodel":  {LangZH: "当前模型", LangEN: "Model"},
 	"panel.permmode":  {LangZH: "权限模式", LangEN: "Permission"},
 	"panel.context":   {LangZH: "上下文", LangEN: "Context"},
@@ -917,8 +875,8 @@ var translations = map[string]map[Lang]string{
 		LangEN: "commands & shortcuts",
 	},
 	"banner.tip.model": {
-		LangZH: "切换 auto / flash / pro",
-		LangEN: "switch auto / flash / pro",
+		LangZH: "切换 flash / pro",
+		LangEN: "switch flash / pro",
 	},
 	"banner.tip.mention": {
 		LangZH: "引用工作区文件",

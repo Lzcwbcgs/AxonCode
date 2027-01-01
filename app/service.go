@@ -89,8 +89,9 @@ func New(cfg runner.Request, interactive, pending bool) *Service {
 	s := &Service{ctx: ctx, cancel: cancel, run: runner.New(runner.Options{Interactive: interactive}), cfg: cfg, listeners: make(map[*Subscription]struct{})}
 	s.state = State{History: cloneHistory(cfg.History), Summary: cfg.Summary, Pin: cfg.ForceRole, Mode: cfg.Mode, Working: cfg.WorkingMode, Pending: pending}
 	if s.state.Pin == "" {
-		s.state.Pin = "auto"
+		s.state.Pin = ModelPinDefault()
 	}
+	s.state.Pin, _ = cfg.Models.Selected(s.state.Pin)
 	if s.state.Mode == "" {
 		s.state.Mode = agent.AgentMode_Auto
 	}

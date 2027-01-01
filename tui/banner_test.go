@@ -17,7 +17,7 @@ func buildBannerSampleModel(w, h int) model {
 	m.mode = agent.AgentMode_Auto
 	m.workingMode = agent.WorkingModeDefault
 	m.activeModelID = "deepseek/deepseek-chat"
-	m.modelPin = "auto"
+	m.modelPin = "flash"
 	m.workspace = "/Users/dev/github/AxonCode"
 	m.version = "0.4.2"
 
@@ -117,7 +117,7 @@ func TestWelcomeBannerBilingualAndTheme(t *testing.T) {
 	currentLang.Store(LangZH)
 	m := buildBannerSampleModel(104, 28)
 	zhPlain := ansi.Strip(m.View().Content)
-	for _, want := range []string{"AxonCode v0.4.2", "█████╗", "快速开始", "当前会话", "deepseek-chat [auto]"} {
+	for _, want := range []string{"AxonCode v0.4.2", "█████╗", "快速开始", "当前会话", "deepseek-chat [flash]"} {
 		if !strings.Contains(zhPlain, want) {
 			t.Errorf("ZH banner missing %q:\n%s", want, zhPlain)
 		}

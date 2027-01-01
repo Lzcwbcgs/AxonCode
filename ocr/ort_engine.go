@@ -6,7 +6,7 @@ import (
 	ort "github.com/getcharzp/onnxruntime_purego"
 )
 
-// OpenORTEngine is the common loading path for OCR and the semantic router.
+// OpenORTEngine loads the verified OCR runtime.
 func OpenORTEngine(path string) (*ort.Engine, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {

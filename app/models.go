@@ -42,6 +42,7 @@ func (s *Service) SaveModels(cfg *config.Config, archive, previous string) (agen
 		entry.Vision = caps[modelCapKey(*entry)].Vision
 	}
 	s.cfg.Models = models
+	s.state.Pin, _ = models.Selected(s.state.Pin)
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(models))
 	s.probeVision()
 	s.emit(Update{Kind: "models", Flash: models.Flash.Model, Pro: models.Pro.Model, State: State{Pin: s.state.Pin}})

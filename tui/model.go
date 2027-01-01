@@ -169,11 +169,9 @@ type model struct {
 	setupModelFetchGen    int                 // 异步拉取请求代数，防过期响应回灌
 
 	// activeModelRole 是上一轮 / 当前流的实际生效角色 ("flash" / "pro")。
-	// 每条新用户消息默认从 flash 起手;agent.ModelSwitchMsg 到达时更新为 pro。
 	activeModelRole string
 
-	// modelPin 是用户用 /model 锁定的模型:"auto"(默认,走语义路由) / "flash" / "pro"。
-	// 用于显示当前路由选择。
+	// modelPin is the user-selected slot.
 	modelPin      string
 	activeModelID string
 
@@ -364,7 +362,6 @@ type model struct {
 	workingModeModalIdx  int
 
 	// /model 选择 modal 状态。showModelModal=true 时路由按键到 modal,
-	// modelModalIdx ∈ {0:auto, 1:flash, 2:pro}。
 	showModelModal bool
 	modelModalIdx  int
 
@@ -545,13 +542,7 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *
 	wci.CharLimit = 64
 	wci.SetWidth(54)
 
-	// 起手角色 = flash (若 flash 未配置则退化到 pro)
-	role := "flash"
-	activeID := models.Flash.Model
-	if activeID == "" {
-		role = "pro"
-		activeID = models.Pro.Model
-	}
+	role, selected := models.Selected(modelPinDefault())
 
 	wd, orphaned := w.Root, w.Orphaned
 	loader, skillCatalog, workflowLoader := w.Skills, w.Catalog, w.Workflows
@@ -565,8 +556,8 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *
 		input:             ti,
 		models:            models,
 		activeModelRole:   role,
-		activeModelID:     activeID,
-		modelPin:          "auto",
+		activeModelID:     selected.Model,
+		modelPin:          role,
 		version:           version,
 		mode:              agent.AgentMode_Auto,
 		workingMode:       agent.WorkingModeDefault, // 默认 kp;下方从 session 恢复
@@ -1371,7 +1362,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// /model modal:↑/↓ 选 auto/flash/pro,Enter 确认,Esc 取消
 		if m.showModelModal {
 			switch msg.String() {
 			case "up", "k":
@@ -1380,14 +1370,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case "down", "j":
-				if m.modelModalIdx < 2 {
+				if m.modelModalIdx+1 < len(m.modelOptions()) {
 					m.modelModalIdx++
 				}
 				return m, nil
 			case "enter":
-				opts := []string{"auto", tools.RoleFlash, tools.RolePro}
+				opts := m.modelOptions()
 				m.showModelModal = false
-				m.applyModelPin(opts[m.modelModalIdx])
+				if m.modelModalIdx < len(opts) {
+					m.applyModelPin(opts[m.modelModalIdx])
+				}
 				return m, nil
 			case "esc", "ctrl+c":
 				m.showModelModal = false
@@ -2351,11 +2343,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.activeModelRole = msg.Role
 		m.activeModelID = msg.ModelID
-		if msg.Reason != "" {
-			// 升级类的切换在聊天流里留一行可见痕迹,便于用户察觉为什么变贵了
-			m.chatContent.Append(fmt.Sprintf("\n[已升级到 %s 模型] 原因: %s\n", msg.Role, msg.Reason))
-			m.refreshViewport()
-		}
 		return m, nil
 
 	case agent.PlanCreatedMsg:
@@ -2755,21 +2742,6 @@ func (m *model) handleSlashCommand(input string) tea.Cmd {
 	if strings.HasPrefix(cmd, "/working-mode") { // 带参数(kp/openspec/sp)
 		return m.handleWorkingModeCommand(cmd)
 	}
-	// 两组分开维护:-pro 管"升级 pro",-flash 管"维持 flash"。
-	// 命令名带完整后缀,彼此不互为前缀 —— 别再退回 "/router-add" 这种短前缀,
-	// 那会把 -pro / -flash 一起吞掉。
-	if strings.HasPrefix(cmd, "/router-add-pro") { // 带参数:整句(保留大小写,传原文)
-		return m.handleRouterAddCommand("pro", input)
-	}
-	if strings.HasPrefix(cmd, "/router-add-flash") {
-		return m.handleRouterAddCommand("flash", input)
-	}
-	if strings.HasPrefix(cmd, "/router-delete-pro") { // 带参数:序号或整句(同上)
-		return m.handleRouterDeleteCommand("pro", input)
-	}
-	if strings.HasPrefix(cmd, "/router-delete-flash") {
-		return m.handleRouterDeleteCommand("flash", input)
-	}
 	if strings.HasPrefix(cmd, "/session-rename") { // 带参数:新标题(保留大小写,传原文)
 		return m.handleSessionRenameCommand(input)
 	}
@@ -2821,10 +2793,6 @@ func (m *model) handleSlashCommand(input string) tea.Cmd {
 		}
 	case "/compact":
 		return m.startManualCompaction()
-	case "/router-list-pro":
-		m.handleRouterListCommand("pro")
-	case "/router-list-flash":
-		m.handleRouterListCommand("flash")
 	case "/status":
 		m.toggleStatusPanel()
 	case "/thinking":
@@ -3101,7 +3069,6 @@ func (m *model) applySandboxMode(mode tools.SandboxMode) tea.Cmd {
 }
 
 // handleModelCommand 处理 /model:无参数(或参数不认识)→ 弹窗选择;
-// /model auto|flash|pro 带有效参数 → 直接应用(快捷方式)。
 func (m *model) handleModelCommand(cmd string) tea.Cmd {
 	fields := strings.Fields(cmd)
 	if len(fields) < 2 {
@@ -3109,7 +3076,7 @@ func (m *model) handleModelCommand(cmd string) tea.Cmd {
 		return nil
 	}
 	switch fields[1] {
-	case "auto", tools.RoleFlash, tools.RolePro:
+	case tools.RoleFlash, tools.RolePro:
 		m.applyModelPin(fields[1])
 	default:
 		m.openModelModal() // 参数不认识也走弹窗,弹窗本身就是引导
@@ -3117,72 +3084,37 @@ func (m *model) handleModelCommand(cmd string) tea.Cmd {
 	return nil
 }
 
-// openModelModal 打开模型选择弹窗,光标停在当前锁定项。
-func (m *model) openModelModal() {
-	m.modelModalIdx = 0 // auto
-	switch m.modelPin {
-	case tools.RoleFlash:
-		m.modelModalIdx = 1
-	case tools.RolePro:
-		m.modelModalIdx = 2
+func (m model) modelOptions() []string {
+	var opts []string
+	if m.models.Flash.Model != "" {
+		opts = append(opts, tools.RoleFlash)
 	}
+	if m.models.Pro.Model != "" {
+		opts = append(opts, tools.RolePro)
+	}
+	return opts
+}
+
+func (m *model) openModelModal() {
+	m.modelModalIdx = max(0, slices.Index(m.modelOptions(), m.modelPin))
 	m.showModelModal = true
 }
 
-// applyModelPin 应用模型选择:设 m.modelPin;锁定 flash/pro 时插入一对 user/assistant
-// 锁定提示(让模型从上下文知道当前锁的是哪个),auto 恢复语义路由。
-// 锁的强制力在 StartStream(forceRole)+SwitchModel 闸门,不依赖这对消息。
 func (m *model) applyModelPin(arg string) {
 	if !m.control("routing", arg) {
 		return
 	}
 	m.restoreModelPin(arg)
 	m.invalidateBanner()
-	if arg == "auto" {
-		m.appendChat("assistant", T("model.unlocked"))
-	} else {
-		m.appendChat("assistant", lockedModelMsg(arg))
-	}
+	m.appendChat("assistant", fmt.Sprintf(T("model.locked"), arg))
 }
 
-// restoreModelPin 把从 session 读出的 /model 选择应用到内存(不写盘、不插提示对)。
-// flash/pro 且对应模型已配置 → 锁定并即时切右栏显示;否则回退 auto(右栏起手 flash,
-// flash 未配置则 pro)。供 initialModel 启动恢复与 loadCurrentConversation 切会话恢复共用。
 func (m *model) restoreModelPin(pin string) {
-	// 会话从没锁过(空)→ 回落全局记忆的上次 /model 选择(meta.ModelPin);
-	// 存过 auto/flash/pro 则按原样恢复 —— 会话自己的选择优先于全局默认。
 	if pin == "" {
 		pin = modelPinDefault()
 	}
-	switch {
-	case pin == tools.RoleFlash && m.models.Flash.Model != "":
-		m.modelPin = tools.RoleFlash
-		m.setActiveModel(tools.RoleFlash)
-	case pin == tools.RolePro && m.models.Pro.Model != "":
-		m.modelPin = tools.RolePro
-		m.setActiveModel(tools.RolePro)
-	default:
-		m.modelPin = "auto"
-		if m.models.Flash.Model != "" {
-			m.setActiveModel(tools.RoleFlash)
-		} else {
-			m.setActiveModel(tools.RolePro)
-		}
-	}
-}
-
-// setActiveModel 立即把状态区显示的活跃模型切到 role,使 /model 选择即时反映在右栏。
-func (m *model) setActiveModel(role string) {
-	m.activeModelRole = role
-	if role == tools.RolePro {
-		m.activeModelID = m.models.Pro.Model
-	} else {
-		m.activeModelID = m.models.Flash.Model
-	}
-}
-
-func lockedModelMsg(role string) string {
-	return fmt.Sprintf(T("model.locked"), role)
+	role, entry := m.models.Selected(pin)
+	m.modelPin, m.activeModelRole, m.activeModelID = role, role, entry.Model
 }
 
 // inInputArea 判断鼠标坐标是否落在输入区（活动行 + 上细线 + textarea + 下细线），

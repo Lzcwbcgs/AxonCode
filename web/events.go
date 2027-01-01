@@ -122,7 +122,7 @@ func toWebEvent(msg agent.Event) (Event, bool) {
 		ok := m.Success
 		return Event{Kind: "tool_result", Name: m.Name, Output: m.Output, Success: &ok}, true
 	case agent.ModelSwitchMsg:
-		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID, Reason: m.Reason}, true
+		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID}, true
 	case agent.PlanCreatedMsg:
 		return Event{Kind: "plan", Plan: toPlanNodes(m.Plans), PlanKind: m.Kind}, true
 	case agent.TaskStatusMsg:

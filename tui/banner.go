@@ -219,7 +219,7 @@ func (m model) bannerVersionLabel() string {
 	return "v" + v
 }
 
-// bannerShortModel 返回适合横幅展示的精简模型名与路由标签。
+// bannerShortModel 返回适合横幅展示的精简模型名与模型槽位标签。
 func (m model) bannerShortModel() (name, pin string, pinCol color.Color) {
 	name = m.activeModelID
 	if i := strings.LastIndexByte(name, '/'); i >= 0 {
@@ -230,7 +230,7 @@ func (m model) bannerShortModel() (name, pin string, pinCol color.Color) {
 	}
 	pin = m.modelPin
 	if pin == "" {
-		pin = "auto"
+		pin = "flash"
 	}
 	pinCol = dimColor
 	switch pin {
@@ -546,7 +546,7 @@ func renderBannerSubtitle() string {
 	return strings.Join(styled, dotSt.Render(" · "))
 }
 
-// renderCompactSessionLine 渲染中/窄屏单行会话摘要（模式 · 模型[路由] · 路径或 /help）。
+// renderCompactSessionLine 渲染中/窄屏单行会话摘要（模式 · 模型[模型槽位] · 路径或 /help）。
 func (m model) renderCompactSessionLine(budget int) string {
 	if budget <= 0 {
 		return ""

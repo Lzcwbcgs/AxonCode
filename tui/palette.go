@@ -49,12 +49,6 @@ func slashCommands() []struct{ name, desc string } {
 		{"/agents", "查看任务与子代理状态"},
 		{"/cancel-agent", "取消指定子代理 ID"},
 		{"/undo", T("cmd.undo.desc")},
-		{"/router-list-pro", T("cmd.routerlistpro.desc")},
-		{"/router-list-flash", T("cmd.routerlistflash.desc")},
-		{"/router-add-pro", T("cmd.routeraddpro.desc")},
-		{"/router-add-flash", T("cmd.routeraddflash.desc")},
-		{"/router-delete-pro", T("cmd.routerdeletepro.desc")},
-		{"/router-delete-flash", T("cmd.routerdeleteflash.desc")},
 		{"/help", T("cmd.help.desc")},
 		{"/exit", T("cmd.exit.desc")},
 	}
@@ -66,8 +60,7 @@ func slashCommands() []struct{ name, desc string } {
 // /mcp-add /lang /sessions 等)不在此列——它们无参即弹窗,本就是"弹出"。
 func slashCommandNeedsArg(name string) bool {
 	switch name {
-	case "/workflow", "/ultracode", "/session-rename",
-		"/router-add-pro", "/router-add-flash", "/router-delete-pro", "/router-delete-flash":
+	case "/workflow", "/ultracode", "/session-rename":
 		return true
 	}
 	return false

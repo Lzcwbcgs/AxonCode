@@ -167,16 +167,6 @@ func parseUpdatePlanStatusArgs(rawArgs string) (id string, status PlanStatus, su
 	return p.ID, status, p.Summary, nil
 }
 
-// parseSwitchModelReason 从 SwitchModel 工具调用 args 里抠 reason 字段。
-// 解析失败 / 字段缺失 → 返回空串(允许 LLM 不写 reason,只是 UI 提示更含糊)。
-func parseSwitchModelReason(rawArgs string) string {
-	var p struct {
-		Reason string `json:"reason"`
-	}
-	_ = json.Unmarshal([]byte(rawArgs), &p)
-	return p.Reason
-}
-
 // parseExploreArgs 取 Explore 工具参数:task(要探索的问题)+ thoroughness(深度,可空)。
 func parseExploreArgs(rawArgs string) (task, thoroughness string) {
 	var p struct {

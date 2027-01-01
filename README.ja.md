@@ -19,7 +19,7 @@ AxonCode はプロジェクトディレクトリで動作します。コード�
 ## 特徴
 
 - **コードナビゲーション**：内蔵コードグラフで定義、参照、呼び出し、実装、変更の影響範囲を検索。Go は `go/types` で解析します。
-- **モデルの選択**：DeepSeek、Xiaomi MiMo、Kimi、Qwen、およびカスタムの OpenAI 互換 API に対応。flash と pro を別々に設定し、ローカルでルーティングします。
+- **モデルの選択**：DeepSeek、Xiaomi MiMo、Kimi、Qwen、およびカスタムの OpenAI 互換 API に対応。flash と pro を別々に設定し、手動で切り替えます。
 - **タスク実行**：Todo で順序付き作業を追跡し、Plan DAG で独立した作業を並行実行。JavaScript Workflow として再利用可能な手順を保存できます。
 - **3 つのインターフェース**：対話型ターミナル、ブラウザーの Web パネル、スクリプトやパイプ向けの `exec`。
 - **セッションの保存**：会話とツール呼び出しの復元、複数セッションの切り替え、長いコンテキストの圧縮に対応。
@@ -31,7 +31,7 @@ AxonCode はプロジェクトディレクトリで動作します。コード�
 ### 必要な環境
 
 - Windows、macOS、Linux。ソースからのビルドには [Go 1.25.8 以降](https://go.dev/dl/)が必要です。
-- 対応モデルサービスと API キー。ローカルルーティングと OCR は初回使用時にモデルをダウンロードします。
+- 対応モデルサービスと API キー。OCR は初回使用時にモデルをダウンロードします。
 - Windows で ONNX Runtime DLL の初期化に失敗する場合、アーキテクチャに合う [Microsoft Visual C++ ランタイム](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)を確認してください。
 
 ### 1. 取得してビルド
@@ -117,7 +117,7 @@ cat error.log | axoncode exec "このエラーログを分析してください"
 | --- | --- |
 | `/config` | プロバイダーと API キーを設定 |
 | `/provider` | 設定済みプロバイダーを切り替え |
-| `/model` | 自動ルーティング、flash、pro を選択。`/model flash` も使用可能 |
+| `/model` | `/model flash` または `/model pro` で切り替え |
 | `/reasoning` | flash / pro の推論パラメーターを個別に設定 |
 | `/new` / `/sessions` | 会話の新規作成 / 切り替え |
 | `/compact` | コンテキストを手動圧縮 |
@@ -142,7 +142,7 @@ Workflow は JavaScript で記述し、`.axoncode/workflows/` に保存できま
 
 初期設定は DeepSeek、Xiaomi MiMo、Kimi、Qwen、カスタムプロバイダーに対応します。`~/.axoncode/model.yaml` の flash と pro にそれぞれ `base_url`、`model`、`api_key`、`max_tokens`、`context_window` を指定でき、別々のプロバイダーも使えます。`/config` で設定したプロバイダーは `~/.axoncode/provider.yaml` に保存され、`/provider` で切り替えられます。
 
-自動ルーティングは追加の LLM 呼び出しなしにローカルで開始モデルを選択し、ルーティングモデルが利用できない場合は flash にフォールバックします。`/model` で手動選択でき、`/router-list-pro` と `/router-list-flash` で例文を確認し、対応する `/router-add-*` と `/router-delete-*` で調整できます。設定は `~/.axoncode/router.yaml` に保存されます。
+`/model` または Web の選択欄でモデルを指定します。新しい会話には直前の選択が適用され、既存の会話には個別の設定が残ります。初回と旧設定の `auto` では `flash` を使い、`pro` のみ設定されている場合は `pro` を使います。
 
 ### MCP と Skills
 
@@ -180,7 +180,7 @@ go test ./...
 
 | ディレクトリ | 役割 |
 | --- | --- |
-| `agent/` | モデル通信、ツールループ、ルーティング、タスク管理 |
+| `agent/` | モデル通信、ツールループ、タスク管理 |
 | `app/`、`cli/`、`tui/`、`web/` | アプリケーションコアと各インターフェース |
 | `tools/`、`codegraph/`、`ocr/` | ツール、コードグラフ、ローカル OCR |
 | `config/`、`session/` | モデル設定とセッションの永続化 |

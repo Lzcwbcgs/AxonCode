@@ -55,6 +55,7 @@ func TestCompressionCheckpointReload(t *testing.T) {
 				}))
 				defer srv.Close()
 				s := testService(t, srv.URL)
+				s.state.Pin = "pro"
 				s.cfg.Models.Pro = agent.ModelEntry{Model: "pro", ContextWindow: window, BaseURL: srv.URL}
 				mgr := s.cfg.Session
 				s.state.History = cloneHistory(history)
@@ -156,6 +157,7 @@ func TestInvalidShadowCannotReplaceCheckpoint(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := testService(t, srv.URL)
+	s.state.Pin = "pro"
 	s.cfg.Models.Pro = agent.ModelEntry{Model: "pro", ContextWindow: 4000, BaseURL: srv.URL}
 	s.state.History = compressionHistory()
 	s.state.Summary = "original"

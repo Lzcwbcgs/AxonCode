@@ -16,15 +16,20 @@ func (s *Service) Compact() error {
 	if s.busy() || s.closed {
 		return runner.ErrBusy
 	}
-	if s.cfg.Session == nil || s.state.Pending || s.cfg.Models.Pro.Model == "" {
-		return errors.New("无可用会话或 Pro 模型")
+	if s.cfg.Session == nil || s.state.Pending || s.selectedModel().Model == "" {
+		return errors.New("无可用会话或模型")
 	}
 	s.compress(true, false)
 	return nil
 }
 
+func (s *Service) selectedModel() agent.ModelEntry {
+	_, entry := s.cfg.Models.Selected(s.state.Pin)
+	return entry
+}
+
 func (s *Service) window() int {
-	if w := s.cfg.Models.Pro.ContextWindow; w > 0 {
+	if w := s.selectedModel().ContextWindow; w > 0 {
 		return w
 	}
 	return 65536
@@ -35,7 +40,7 @@ func (s *Service) estimate() int {
 }
 
 func (s *Service) autoCompact() bool {
-	if s.cfg.Session == nil || s.cfg.Models.Pro.Model == "" {
+	if s.cfg.Session == nil || s.selectedModel().Model == "" {
 		return false
 	}
 	n := 0
@@ -69,11 +74,8 @@ func (s *Service) compress(manual, shadow bool) {
 		s.emit(Update{Kind: "compacting"})
 	}
 	gen := s.generation
-	_, model, sys, specs := s.cfg.Session.LoadPrefixSnapshot()
-	entry := s.cfg.Models.Pro
-	if model != "" && model == s.cfg.Models.Flash.Model {
-		entry = s.cfg.Models.Flash
-	}
+	_, _, sys, specs := s.cfg.Session.LoadPrefixSnapshot()
+	entry := s.selectedModel()
 	h, w := slices.Clone(s.state.History), s.window()
 	s.workers.Add(1)
 	go func() {

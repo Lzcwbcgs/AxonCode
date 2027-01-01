@@ -332,8 +332,6 @@ func extractMainArg(name, argsJSON string) string {
 		return ""
 	case "Bash":
 		return strVal(args["command"])
-	case "SwitchModel":
-		return strVal(args["reason"])
 	case "UpdatePlanStatus":
 		id, st := strVal(args["id"]), strVal(args["status"])
 		if id != "" && st != "" {

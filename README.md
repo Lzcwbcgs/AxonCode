@@ -2,7 +2,7 @@
 
 # AxonCode
 
-**自带代码图谱、10 语言按需 LSP 与本地模型路由的 Go 单文件 AI 编程助手**
+**自带代码图谱、10 语言按需 LSP 与手动模型选择的 Go 单文件 AI 编程助手**
 
 终端 TUI · 浏览器 Web 面板 · 管道 `exec` · 原生支持 DeepSeek / Kimi / 通义千问 / OpenAI 兼容接口
 
@@ -26,8 +26,8 @@
 
 - **真代码理解，而不是盲目 Grep**
   内置多语言代码图谱（Go 使用 `go/types`），直接查询定义、引用、调用链、接口实现与修改影响范围；同时支持 **10 种语言的按需托管 LSP**（Go / TS / Python / Rust / C / C++ / Java / C# / PHP / HTML / CSS），无需打开 IDE，修改文件后自动附带编译诊断。
-- **本地零 Token 路由，省钱且不降智**
-  开箱预置 **DeepSeek、Kimi、通义千问、小米 MiMo** 及任意 OpenAI 兼容接口。可为 `flash`（快/便宜）和 `pro`（强推理）配置不同模型甚至不同供应商，由本地路由器自动分流——**路由决策本身不额外消耗 LLM Token**。
+- **自己选择模型**
+  支持 **DeepSeek、Kimi、通义千问、小米 MiMo** 和自定义 OpenAI 兼容接口。用 `/config` 配置 `flash` 和 `pro`，两个位置可以使用不同供应商。
 - **单文件跨平台，Windows 一等公民**
   Go 编译单二进制，零 Node/Python 依赖，原生支持 Windows / macOS / Linux（x64 & ARM64）。自带一键安装、SHA256 校验与 `axoncode update` 自更新。
 - **可控、可并发、可复用的工程流**
@@ -37,7 +37,7 @@
 | --- | --- |
 | **分发形态** | 单一 Go 二进制，无运行时依赖，内置自更新 |
 | **代码导航与诊断** | 内置多语言 CodeGraph + 10 语言按需托管 LSP + 改后自动诊断 |
-| **模型与成本控制** | 任意 OpenAI 兼容接口 + 本地零 Token `flash`/`pro` 智能路由 |
+| **模型选择** | 用 `/model` 切换已配置的模型，按会话保存选择 |
 | **交互入口** | 终端 TUI + 浏览器 Web 面板 + 脚本管道 `exec` 三合一 |
 | **安全隔离** | Review / Auto / Plan 三模式 + Native / Docker 沙箱 |
 | **扩展生态** | MCP Server + Skills（兼容 `~/.claude/skills/` 与 `~/.agents/skills/`）+ JS Workflow |
@@ -76,7 +76,7 @@ cd AxonCode
 go build -o axoncode .   # Windows 使用: go build -o axoncode.exe .
 ```
 
-> Windows 上若使用本地路由或 OCR 时遇到 ONNX Runtime DLL 初始化失败，请安装对应架构的 [Microsoft Visual C++ 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。
+> Windows 上若使用 OCR 时遇到 ONNX Runtime DLL 初始化失败，请安装对应架构的 [Microsoft Visual C++ 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。
 
 </details>
 
@@ -87,7 +87,13 @@ cd /path/to/your/project
 axoncode
 ```
 
-首次启动会弹出配置向导，选择供应商（DeepSeek / MiMo / Kimi / 通义千问 / 自定义）并填入 API Key（保存于 `~/.axoncode/model.yaml`）。输入任务即可开始：
+首次启动时选择供应商并填写 API Key。配置保存在 `~/.axoncode/model.yaml`，可通过 `/config` 修改。自定义供应商可分别填写两个模型的 `base_url`、`model` 和 `api_key`。
+
+输入 `/model` 查看模型名称，或直接输入 `/model flash`、`/model pro`。Web 端使用“模型选择”下拉框。新会话沿用上次选择，已有会话恢复各自的选择。首次使用或旧设置为 `auto` 时默认选 `flash`，仅配置了 `pro` 时使用 `pro`。
+
+主对话、计划子任务、探索和上下文压缩使用所选模型。工作流按脚本设置执行。权限命令 `/auto` 仍然有效。升级后不再读取旧的 `router.yaml` 或下载路由模型，OCR 仍按需下载所需文件。
+
+例如，可以输入以下任务。
 
 ```text
 梳理这个项目的架构，找出请求入口，并检查是否存在潜在的并发隐患。
@@ -185,8 +191,7 @@ Linux 和 macOS 的原生沙箱只允许命令写入工作区、临时目录和�
 | 命令 | 说明 |
 | --- | --- |
 | `/config` / `/provider` | 配置或切换已保存的模型供应商 |
-| `/model` / `/reasoning` | 切换自动路由、`flash`、`pro` 或调整推理参数 |
-| `/router-list-pro` / `/router-list-flash` | 查看本地路由样板句（配合 `/router-add-*`、`/router-delete-*` 微调） |
+| `/model` / `/reasoning` | 手动选择 `flash` 或 `pro`，或调整推理参数 |
 | `/new` / `/sessions` / `/compact` | 新建会话、切换历史会话或手动压缩长上下文 |
 | `/lsp` | 管理托管的 LSP 语言服务器版本 |
 | `/sandbox` | 切换 `native` / `docker` / `off` 沙箱 |

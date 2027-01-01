@@ -25,7 +25,7 @@ func TestExploreToolSpecs_ReadOnlyNoRecursion(t *testing.T) {
 	}
 
 	// 绝不能出现的工具:写/副作用、编排/状态、以及 Explore 自身(套娃)
-	for _, bad := range []string{"Write", "Update", "Bash", "Explore", "CreatePlan", "Todo", "UpdatePlanStatus", "SwitchModel", "AskUser", "Remember", "Memory"} {
+	for _, bad := range []string{"Write", "Update", "Bash", "Explore", "CreatePlan", "Todo", "UpdatePlanStatus", "AskUser", "Remember", "Memory"} {
 		if got[bad] {
 			t.Errorf("探索工具表不应包含 %q(只读/防递归/非编排)", bad)
 		}

@@ -16,7 +16,7 @@ func buildRichSampleModel(w, h int) model {
 	m.mode = agent.AgentMode_Auto
 	m.workingMode = agent.WorkingModeDefault
 	m.activeModelID = "deepseek/deepseek-chat"
-	m.modelPin = "auto"
+	m.modelPin = "flash"
 	m.models = agent.ModelConfig{
 		Flash: agent.ModelEntry{
 			BaseURL:       "https://api.deepseek.com/v1",

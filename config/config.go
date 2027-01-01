@@ -261,7 +261,7 @@ func Exists() bool {
 }
 
 // DefaultFor 按指定供应商构造初始配置:flash/pro 共享该供应商的 base_url 和 key,
-// 只是 model id 不同(flash 便宜起手 / pro 升级强模型)。未知供应商回退 deepseek。
+// 只是 model id 不同。未知供应商回退 deepseek。
 // 用户之后仍可手动编辑 model.yaml 微调 base_url / model。
 func DefaultFor(provider, apiKey string) *Config {
 	mc, ok := modelConfig[provider]
