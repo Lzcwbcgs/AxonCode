@@ -979,6 +979,7 @@ func StartStream(
 					if perr != nil {
 						result = tools.ToolResult{Output: perr.Error(), Success: false}
 					} else {
+						// 仅供 UI 展示，计划节点执行时直接使用本轮的 currentEntry。
 						for i := range plans {
 							plans[i].Model = role
 						}

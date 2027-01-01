@@ -22,7 +22,7 @@ const (
 type PlanItem struct {
 	ID        string   `json:"id"`
 	Title     string   `json:"title"`
-	Model     string   `json:"model"`      // "flash" | "pro"
+	Model     string   `json:"model"`      // 展示用的模型角色，来自当前会话或工作流步骤。
 	DependsOn []string `json:"depends_on"` // 依赖的其他 plan ID
 
 	// 运行时字段 — LLM 看不到,axoncode 内部状态机驱动

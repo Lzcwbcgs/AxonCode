@@ -28,7 +28,6 @@ type Event struct {
 	// model_switch
 	Role    string `json:"role,omitempty"`
 	ModelID string `json:"modelId,omitempty"`
-	Reason  string `json:"reason,omitempty"`
 
 	// models(全量模型名同步:/provider 切供应商后更新 flash/pro 展示名)
 	Flash string `json:"flash,omitempty"`

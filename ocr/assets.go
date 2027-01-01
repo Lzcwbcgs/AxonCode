@@ -289,9 +289,6 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// ORTLibName 返回当前平台的 ONNX Runtime 动态库文件名。
-func ORTLibName() string { return ortLibName }
-
 // EnsureORT prepares the OCR runtime, downloading only on cache miss.
 func EnsureORT(cacheDir string, onProgress ProgressFunc) error {
 	return currentORT.ensure(cacheDir, onProgress)
