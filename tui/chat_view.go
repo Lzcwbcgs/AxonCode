@@ -365,7 +365,7 @@ func (m *model) scrollbarDividers(height int) []string {
 	s := m.chatTrack(height)
 	track := " "
 	if s.thumb > 0 {
-		track = scrollTrackStyle.Render("│")
+		track = scrollTrackStyle.Render(" ")
 	}
 	for i := range out {
 		out[i] = track
@@ -384,11 +384,11 @@ func (m *model) scrollbarDividers(height int) []string {
 		out[i] = full
 	}
 	if part != 0 {
-		// 下缘反色绘制互补的上半块，沿用终端默认背景，滑块总高度不变。
+		// 上下缘共用轨道色与滑块色，下缘交换前景和背景，避免露出终端底色。
 		const blocks = " ▁▂▃▄▅▆▇"
 		glyph := string([]rune(blocks)[8-part])
 		out[row] = scrollThumbStyle.Render(glyph)
-		out[row+s.thumb] = scrollThumbStyle.Reverse(true).Render(glyph)
+		out[row+s.thumb] = scrollThumbStyle.Foreground(scrollTrackColor).Background(scrollThumbColor).Render(glyph)
 	}
 	return out
 }

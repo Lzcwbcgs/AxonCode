@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -245,7 +246,7 @@ func TestScrollbarGripAndRelease(t *testing.T) {
 			m.chatViewport.SetYOffset(start)
 			top := -1
 			for i, cell := range m.scrollbarDividers(h) {
-				if ansi.Strip(cell) != "│" {
+				if ansi.Strip(cell) != " " {
 					top = i
 					break
 				}
@@ -260,7 +261,7 @@ func TestScrollbarGripAndRelease(t *testing.T) {
 			}
 			next, cmd := m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top + 3})
 			m = next.(model)
-			if cmd == nil || ansi.Strip(m.scrollbarDividers(h)[top]) == "│" {
+			if cmd == nil || ansi.Strip(m.scrollbarDividers(h)[top]) == " " {
 				t.Fatal("拖动时滑块直接跳到目标")
 			}
 			next, cmd = m.Update(cmd())
@@ -277,7 +278,7 @@ func TestScrollbarGripAndRelease(t *testing.T) {
 					t.Fatal("拖动中意外反向")
 				}
 			}
-			if ansi.Strip(m.scrollbarDividers(h)[top+3]) == "│" {
+			if ansi.Strip(m.scrollbarDividers(h)[top+3]) == " " {
 				t.Fatal("滑块未跟上鼠标")
 			}
 			next, cmd = m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: top})
@@ -318,7 +319,7 @@ func TestScrollbarFastDrag(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		m = mustModel(m.Update(cmd()))
 		mid := m.chatViewport.YOffset()
-		if math.Abs(float64(mid)-float64(m.scrollLimit())/2) > 0.5 || ansi.Strip(m.scrollbarDividers(h)[h/2]) == "│" {
+		if math.Abs(float64(mid)-float64(m.scrollLimit())/2) > 0.5 || ansi.Strip(m.scrollbarDividers(h)[h/2]) == " " {
 			t.Fatal("掉帧后正文与滑块没有同步到中点")
 		}
 		if drag(h-2) != nil || drag(0) != nil || m.chatViewport.YOffset() != mid {
@@ -361,6 +362,18 @@ func TestScrollbarSubcells(t *testing.T) {
 		for _, cell := range cells {
 			if ansi.StringWidth(cell) != 1 {
 				t.Fatalf("滚动条宽度异常 %q", cell)
+			}
+		}
+		track := lipgloss.NewStyle().Background(scrollTrackColor).Render(" ")
+		if cells[h-1] != track {
+			t.Fatal("滑块外的轨道应连续填充背景色")
+		}
+		if i > 0 && i < 8 {
+			glyph := string([]rune("▇▆▅▄▃▂▁")[i-1])
+			top := lipgloss.NewStyle().Foreground(scrollThumbColor).Background(scrollTrackColor).Render(glyph)
+			bottom := lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor).Render(glyph)
+			if cells[0] != top || cells[1] != bottom {
+				t.Fatalf("滑块偏移 %d/8 时上下边缘未与轨道衔接", i)
 			}
 		}
 		seen[strings.Join(cells, "")] = true
