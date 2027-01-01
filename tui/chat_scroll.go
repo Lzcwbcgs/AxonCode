@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"math"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -11,10 +12,9 @@ import (
 type chatScrollTick uint64
 
 type chatScrollState struct {
-	id        chatScrollTick
-	remaining int    // 距目标的剩余行数，向上为负
-	steps     [4]int // 未来几帧的位移，连续滚轮叠加，滚动条拖动覆盖
-	edge      int    // 边缘拖选每次移动的行数
+	id     chatScrollTick
+	motion scrollMotion
+	edge   int // 边缘拖选每次移动的行数
 }
 
 func (m *model) chatMouseBlocked() bool {
@@ -52,6 +52,100 @@ func (m *model) moveChatSelection(x, y int, layout frameMetrics) {
 	}
 }
 
+// 时间以实际经过的秒数计，速度为行/秒。定时器只负责唤醒，不计帧数。
+type scrollMotion struct {
+	start, target, velocity float64
+	position                float64
+	began                   time.Time
+	duration                time.Duration
+}
+
+func (a scrollMotion) active() bool { return a.duration > 0 }
+
+// 三次 Hermite 插值，终点速度为零。重定向时取同一时刻的位置与导数。
+func (a scrollMotion) sample(now time.Time) (position, velocity float64) {
+	if !a.active() || now.Sub(a.began) >= a.duration {
+		return a.target, 0
+	}
+	t := max(0, float64(now.Sub(a.began))/float64(a.duration))
+	d := a.target - a.start
+	v := a.velocity * a.duration.Seconds()
+	position = a.start + d*t*t*(3-2*t) + v*t*(1-t)*(1-t)
+	velocity = (6*d*t*(1-t) + v*(1-t)*(1-3*t)) / a.duration.Seconds()
+	return
+}
+
+func (m *model) scrollLimit() int {
+	return max(0, m.chatViewport.TotalLineCount()-m.chatViewport.Height())
+}
+
+// wheel 标识滚轮输入：首个事件已立即移动一行，无需提前采样。
+// 滑块拖动没有首行跳步，长距离拖动可在半帧时提前显示进度。
+func (m *model) animateScroll(target float64, duration time.Duration, wheel bool) tea.Cmd {
+	now := time.Now()
+	a := &m.chatScroll.motion
+	pending := a.active()
+	if pending && target == a.target {
+		return nil
+	}
+	pos, velocity := float64(m.chatViewport.YOffset()), 0.0
+	if pending {
+		pos, velocity = a.sample(now)
+	}
+	d := target - pos
+	if wheel && !pending && d != 0 {
+		// 首个滚轮事件立即响应一行，后续位移由同一条曲线承接。
+		pos += math.Copysign(1, d)
+		d = target - pos
+		velocity = d / duration.Seconds()
+	}
+	m.chatViewport.SetYOffset(int(math.Round(pos)))
+	if d == 0 {
+		m.stopChatScroll()
+		return nil
+	}
+	// 反向时刹停；同向保留速度并限制切线，保证单调、不越过目标。
+	if velocity*d < 0 {
+		velocity = 0
+	}
+	velocity = math.Copysign(min(math.Abs(velocity), 3*math.Abs(d)/duration.Seconds()), d)
+	*a = scrollMotion{start: pos, position: pos, target: target, velocity: velocity, began: now, duration: duration}
+	if pending {
+		return nil
+	}
+	// 如果半个周期已足够移动正文一行，就提前采样以减少首帧延迟。
+	if !wheel {
+		early, _ := a.sample(now.Add(scrollFrame / 2))
+		if math.Round(early) != math.Round(pos) {
+			return m.scheduleChatScroll(scrollFrame / 2)
+		}
+	}
+	return m.scheduleChatScroll(scrollFrame)
+}
+
+const (
+	scrollFrame = time.Second / 60
+	// 交互参数，按 60 Hz 约为 4 帧到 6 帧。这里只约束时长，不依赖实际帧数。
+	scrollDuration    = 65 * time.Millisecond
+	fullTrackDuration = 100 * time.Millisecond
+	// 跨行间隔达到两次全轨移动的时长，按停顿后重新起步处理。
+	dragPause = 2 * fullTrackDuration
+)
+
+func (m *model) stepChatScroll() tea.Cmd {
+	now := time.Now()
+	a := &m.chatScroll.motion
+	elapsed := now.Sub(a.began)
+	a.position, _ = a.sample(now)
+	m.chatViewport.SetYOffset(int(math.Round(a.position)))
+	if elapsed >= a.duration {
+		m.stopChatScroll()
+		return nil
+	}
+	// 对齐起点，迟到的帧直接跳过，不逐帧补播。
+	return m.scheduleChatScroll(min(scrollFrame-elapsed%scrollFrame, a.duration-elapsed))
+}
+
 func (m *model) startScrollbar(y, height int) {
 	s := m.chatTrack(height)
 	if s.thumb == 0 {
@@ -59,44 +153,50 @@ func (m *model) startScrollbar(y, height int) {
 	}
 	m.scrollbarDragging = true
 	m.scrollbarStart = m.chatViewport.YOffset()
-	m.scrollbarGrip = y - s.position(m.scrollbarStart)
-	if m.scrollbarGrip < 0 || m.scrollbarGrip >= s.thumb {
-		// 点击轨道时居中定位；抓住滑块时保持原先的抓取点。
-		m.scrollbarGrip = s.thumb / 2
-		m.scrollbarStart = s.offset(y - m.scrollbarGrip)
-		m.scrollbarGrip = y - s.position(m.scrollbarStart)
+	m.scrollbarStartY = y
+	m.scrollbarY = y
+	m.scrollbarMoved = time.Time{}
+	topEighths := s.positionEighths(float64(m.scrollbarStart))
+	if y*8 >= topEighths+s.thumb*8 || (y+1)*8 <= topEighths {
+		// 轨道点击仍直接定位。滑块的两个局部覆盖格都可抓取。
+		m.scrollbarStart = int(math.Round(s.offsetForRow(float64(y) - float64(s.thumb-1)/2)))
 		m.chatViewport.SetYOffset(m.scrollbarStart)
 	}
 }
 
-func (m *model) scrollbarTarget(y, height int) int {
-	s := m.chatTrack(height)
-	pos := y - m.scrollbarGrip
-	// 长会话中一格可能代表数百行。原地按下、横移、松手都不应丢失格内偏移。
-	if pos == s.position(m.scrollbarStart) {
-		return m.scrollbarStart
-	}
-	return s.offset(pos)
-}
-
 func (m *model) dragScrollbar(y, height int) tea.Cmd {
-	distance := m.scrollbarTarget(y, height) - m.chatViewport.YOffset()
-	if distance == m.chatScroll.remaining {
+	if y == m.scrollbarY {
 		return nil
 	}
-	if distance == 0 {
-		m.stopChatScroll()
-		return nil
+	m.scrollbarY = y
+	s := m.chatTrack(height)
+	dy := y - m.scrollbarStartY
+	target := float64(m.scrollbarStart)
+	if dy != 0 && s.travel > 0 {
+		target += float64(dy) * float64(s.maxOffset) / float64(s.travel)
+		// 抓住上缘或下缘的局部格时，鼠标到达端点仍可能差不到一格的行程。
+		// 两端都显式对齐，不能只依赖下方的范围裁剪。
+		if y <= 0 {
+			target = 0
+		} else if y >= height-1 {
+			target = float64(s.maxOffset)
+		}
 	}
-	// 指针给出的是绝对目标，只保留最新位置。首帧跟进一半，两帧内收尾。
-	first, last := distance/2, distance/4
-	if first == 0 {
-		first = distance
+	target = math.Round(min(max(0, target), float64(s.maxOffset)))
+	// 局部调整保持跟手，跨越整条轨道时留出更长的减速区间。
+	fraction := math.Abs(target-float64(m.chatViewport.YOffset())) / float64(max(1, s.maxOffset))
+	duration := scrollDuration + time.Duration(fraction*float64(fullTrackDuration-scrollDuration))
+	// 慢拖时终端只在跨过字符行时报告位置。让相邻过渡略有重叠，
+	// 保留上一段速度；长时间停顿后重新按首次移动处理。
+	now := time.Now()
+	if gap := now.Sub(m.scrollbarMoved); gap > 0 && gap < dragPause {
+		// 按上一次间隔再留 25% 余量，等速慢拖时下次跨行仍有速度可继承。
+		duration = max(duration, gap+gap/4)
 	}
-	return m.queueScroll([4]int{first, distance - first - last, last}, false)
+	m.scrollbarMoved = now
+	return m.animateScroll(target, duration, false)
 }
 
-// 先响应一小步，同一帧内的连续滚轮合并到目标位置，反向时立即丢弃余量。
 func (m *model) scrollChatWheel(msg tea.MouseWheelMsg) tea.Cmd {
 	v := &m.chatViewport
 	if !v.MouseWheelEnabled || msg.Mod.Contains(tea.ModShift) ||
@@ -110,64 +210,16 @@ func (m *model) scrollChatWheel(msg tea.MouseWheelMsg) tea.Cmd {
 	if msg.Button == tea.MouseWheelUp {
 		delta = -delta
 	}
-	if m.chatScroll.remaining*delta < 0 {
-		m.stopChatScroll()
-	}
-	from := v.YOffset() + m.chatScroll.remaining
-	target := max(0, min(from+delta, v.TotalLineCount()-v.Height()))
-	delta = target - from
-	if delta == 0 {
-		return nil
-	}
-	// 每个刻度独立分摊到最多四帧。3 行走 1/1/1，6 行走 1/2/2/1。
-	// 连续输入叠加各自的位移，避免积压后一次跳过一半、停手又拖很长的尾巴。
-	sign := 1
-	if delta < 0 {
-		sign, delta = -1, -delta
-	}
-	var steps [4]int
-	if delta <= 4 {
-		for i := range delta {
-			steps[i] = sign
+	from := v.YOffset()
+	if a := m.chatScroll.motion; a.active() {
+		if (a.target-a.position)*float64(delta) < 0 {
+			m.stopChatScroll()
+		} else {
+			from = int(math.Round(a.target))
 		}
-	} else {
-		outer := delta / 5
-		inner := delta - 2*outer
-		steps = [4]int{sign * outer, sign * (inner / 2), sign * (inner - inner/2), sign * outer}
 	}
-	return m.queueScroll(steps, true)
-}
-
-func (m *model) queueScroll(steps [4]int, add bool) tea.Cmd {
-	s := &m.chatScroll
-	pending := s.remaining != 0
-	if !add {
-		s.remaining = 0
-		s.steps = [4]int{}
-	}
-	for i, step := range steps {
-		s.steps[i] += step
-		s.remaining += step
-	}
-	if pending {
-		return nil
-	}
-	return m.stepChatScroll()
-}
-
-func (m *model) stepChatScroll() tea.Cmd {
-	s := &m.chatScroll
-	step := s.steps[0]
-	copy(s.steps[:], s.steps[1:])
-	s.steps[len(s.steps)-1] = 0
-	s.remaining -= step
-	v := &m.chatViewport
-	v.SetYOffset(v.YOffset() + step)
-	if s.remaining == 0 || (step < 0 && v.AtTop()) || (step > 0 && v.AtBottom()) {
-		m.stopChatScroll()
-		return nil
-	}
-	return m.scheduleChatScroll(time.Second / 60)
+	target := max(0, min(from+delta, m.scrollLimit()))
+	return m.animateScroll(float64(target), scrollDuration, true)
 }
 
 // 终端通常不会报告负坐标，所以首末行就要能触发。越过底边时加速。
@@ -204,7 +256,7 @@ func (m *model) advanceChatScroll(id chatScrollTick) tea.Cmd {
 		m.resetChatInteraction()
 		return nil
 	}
-	if m.chatScroll.remaining != 0 {
+	if m.chatScroll.motion.active() {
 		return m.stepChatScroll()
 	}
 	step := m.chatScroll.edge

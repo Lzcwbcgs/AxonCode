@@ -2,10 +2,14 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -141,34 +145,47 @@ func TestChatEdgeScroll(t *testing.T) {
 }
 
 func TestChatWheelFrames(t *testing.T) {
-	for _, delta := range []int{3, 6} {
-		m := scrollSample(100, 30, 200)
-		m.chatViewport.MouseWheelDelta = delta
-		down := tea.MouseWheelMsg{Button: tea.MouseWheelDown, Y: 3}
-		m = mustModel(m.Update(down))
-		first := m.chatViewport.YOffset()
-		if first <= 0 || first >= delta {
-			t.Fatal("滚轮首帧应立即移动一部分")
+	synctest.Test(t, func(t *testing.T) {
+		for _, delta := range []int{3, 6} {
+			m := scrollSample(100, 30, 500)
+			m.chatViewport.MouseWheelDelta = delta
+			down := tea.MouseWheelMsg{Button: tea.MouseWheelDown, Y: 3}
+			next, cmd := m.Update(down)
+			m = next.(model)
+			for i := 1; i < 10; i++ {
+				next, extra := m.Update(down)
+				m = next.(model)
+				if extra != nil {
+					t.Fatal("重复安排滚动定时器")
+				}
+			}
+			if m.chatViewport.YOffset() != 1 {
+				t.Fatal("滚轮首帧应立即前进一行")
+			}
+			start := time.Now()
+			for cmd != nil {
+				prev := m.chatViewport.YOffset()
+				next, cmd = m.Update(cmd())
+				m = next.(model)
+				if d := m.chatViewport.YOffset() - prev; d < 0 || d > delta*4 {
+					t.Fatalf("连续滚轮位移过于集中 %d", d)
+				}
+				if time.Since(start) > 100*time.Millisecond {
+					t.Fatal("连续滚动拖尾过长")
+				}
+			}
+			if m.chatViewport.YOffset() != delta*10 {
+				t.Fatal("丢失滚动距离")
+			}
+			m = mustModel(m.Update(down))
+			old := m.chatScroll.id
+			m = mustModel(m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp, Y: 3}))
+			m = mustModel(m.Update(old))
+			if m.chatViewport.YOffset() != delta*10 {
+				t.Fatal("反向后旧帧仍生效")
+			}
 		}
-		next, cmd := m.Update(down)
-		m = next.(model)
-		if cmd != nil || m.chatViewport.YOffset() != first {
-			t.Fatal("连续滚轮应合并")
-		}
-		for i := 0; i < 8 && m.chatScroll.remaining != 0; i++ {
-			m = mustModel(m.Update(m.chatScroll.id))
-		}
-		if m.chatViewport.YOffset() != 2*delta {
-			t.Fatal("丢失滚动距离")
-		}
-		m = mustModel(m.Update(down))
-		old := m.chatScroll.id
-		m = mustModel(m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp, Y: 3}))
-		m = mustModel(m.Update(old))
-		if m.chatViewport.YOffset() != 2*delta {
-			t.Fatal("反向后旧帧仍生效")
-		}
-	}
+	})
 }
 
 func BenchmarkChatDrag(b *testing.B) {
@@ -220,118 +237,241 @@ func BenchmarkChatScrollFrame(b *testing.B) {
 }
 
 func TestScrollbarGripAndRelease(t *testing.T) {
-	for _, n := range []int{80, 5000} {
-		m := scrollSample(120, 40, n)
-		layout := m.metrics()
-		h, x := layout.bodyH, layout.chatW
-		start := n/3 + 1
-		m.chatViewport.SetYOffset(start)
-		// 从画面找出滑块首行，不依赖目标偏移的计算公式。
-		top := -1
-		for i, cell := range m.scrollbarDividers(h) {
-			if ansi.Strip(cell) == "┃" {
-				top = i
-				break
+	synctest.Test(t, func(t *testing.T) {
+		for _, n := range []int{80, 5000} {
+			m := scrollSample(120, 40, n)
+			layout := m.metrics()
+			h, x := layout.bodyH, layout.chatW
+			start := n/3 + 1
+			m.chatViewport.SetYOffset(start)
+			top := -1
+			for i, cell := range m.scrollbarDividers(h) {
+				if ansi.Strip(cell) != " " {
+					top = i
+					break
+				}
 			}
-		}
-		if top < 1 {
-			t.Fatalf("未找到滑块，历史行数 %d", n)
-		}
-		m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: top}))
-		m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x - 2, Y: top}))
-		if !m.scrollbarDragging || m.chatViewport.YOffset() != start {
-			t.Fatal("抓住滑块或横移时视口跳动")
-		}
-		move := tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top + 3}
-		next, cmd := m.Update(move)
-		m = next.(model)
-		if cmd == nil || m.chatViewport.YOffset() <= start || ansi.Strip(m.scrollbarDividers(h)[move.Y]) != "┃" {
-			t.Fatal("滑块应跟手且正文首帧立即移动")
-		}
-		first := m.chatViewport.YOffset()
-		for i := 0; cmd != nil && i < 2; i++ {
-			prev := m.chatViewport.YOffset()
-			next, cmd = m.Update(m.chatScroll.id)
+			if top < 1 {
+				t.Fatal("未找到滑块")
+			}
+			m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: top}))
+			m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x - 2, Y: top}))
+			if !m.scrollbarDragging || m.chatViewport.YOffset() != start {
+				t.Fatal("按下或横移导致跳动")
+			}
+			next, cmd := m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top + 3})
 			m = next.(model)
-			if m.chatViewport.YOffset() <= prev {
-				t.Fatal("拖动中出现停帧或反向")
+			if cmd == nil || ansi.Strip(m.scrollbarDividers(h)[top]) == " " {
+				t.Fatal("拖动时滑块直接跳到目标")
+			}
+			next, cmd = m.Update(cmd())
+			m = next.(model)
+			first := m.chatViewport.YOffset()
+			if first <= start || float64(first) >= m.chatScroll.motion.target {
+				t.Fatal("首帧应位于起点和终点之间")
+			}
+			for cmd != nil {
+				prev := m.chatViewport.YOffset()
+				next, cmd = m.Update(cmd())
+				m = next.(model)
+				if m.chatViewport.YOffset() < prev {
+					t.Fatal("拖动中意外反向")
+				}
+			}
+			if ansi.Strip(m.scrollbarDividers(h)[top+3]) == " " {
+				t.Fatal("滑块未跟上鼠标")
+			}
+			next, cmd = m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: top})
+			m = next.(model)
+			if m.scrollbarDragging || cmd == nil || m.chatViewport.YOffset() <= start {
+				t.Fatal("松手时不应瞬移")
+			}
+			for cmd != nil {
+				next, cmd = m.Update(cmd())
+				m = next.(model)
+			}
+			if m.chatViewport.YOffset() != start {
+				t.Fatal("拖回起点应恢复原始行")
 			}
 		}
-		if cmd != nil || m.chatViewport.YOffset() <= first {
-			t.Fatal("拖动应在三帧内落位")
-		}
-		m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top}))
-		old := m.chatScroll.id
-		m = mustModel(m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: top}))
-		m = mustModel(m.Update(old))
-		if m.scrollbarDragging || m.chatViewport.YOffset() != start {
-			t.Fatal("拖回起点应恢复原始行，松手后不能继续移动")
-		}
-	}
+	})
 }
 
 func TestScrollbarFastDrag(t *testing.T) {
-	m := scrollSample(100, 30, 5000)
-	h, x := m.metrics().bodyH, m.metrics().chatW
-	m.chatViewport.SetYOffset(1)
-	if ansi.Strip(m.scrollbarDividers(h)[0]) == "┃" {
-		t.Fatal("仍有上一行时，滑块不能提前到顶")
+	synctest.Test(t, func(t *testing.T) {
+		m := scrollSample(100, 30, 5000)
+		h, x := m.metrics().bodyH, m.metrics().chatW
+		m.chatViewport.SetYOffset(500)
+		m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: 0}))
+		if !m.chatViewport.AtTop() {
+			t.Fatal("点击轨道起点应立即回到顶部")
+		}
+		drag := func(y int) tea.Cmd {
+			next, cmd := m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: y})
+			m = next.(model)
+			return cmd
+		}
+		cmd := drag(h - 1)
+		if cmd == nil {
+			t.Fatal("未安排动画")
+		}
+		// 故意让首帧迟到，100ms 的整轨移动在 50ms 时应走到中点。
+		time.Sleep(50 * time.Millisecond)
+		m = mustModel(m.Update(cmd()))
+		mid := m.chatViewport.YOffset()
+		if math.Abs(float64(mid)-float64(m.scrollLimit())/2) > 0.5 || ansi.Strip(m.scrollbarDividers(h)[h/2]) == " " {
+			t.Fatal("掉帧后正文与滑块没有同步到中点")
+		}
+		if drag(h-2) != nil || drag(0) != nil || m.chatViewport.YOffset() != mid {
+			t.Fatal("同一时刻应合并移动事件")
+		}
+		time.Sleep(scrollFrame)
+		m = mustModel(m.Update(m.chatScroll.id))
+		if m.chatViewport.YOffset() >= mid {
+			t.Fatal("反向后仍向下滚动")
+		}
+		// 最后一次移动事件丢失，松手给出新目标，旧定时器继续驱动收尾。
+		m = mustModel(m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
+		if m.chatViewport.AtBottom() {
+			t.Fatal("松手瞬移")
+		}
+		time.Sleep(110 * time.Millisecond)
+		m = mustModel(m.Update(m.chatScroll.id))
+		if !m.chatViewport.AtBottom() || m.chatScroll.motion.active() {
+			t.Fatal("未按松手位置落到底部")
+		}
+		m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
+		drag(0)
+		stale := m.chatScroll.id
+		m = mustModel(m.Update(tea.WindowSizeMsg{Width: 90, Height: 36}))
+		before := m.chatViewport.YOffset()
+		m = mustModel(m.Update(stale))
+		if m.scrollbarDragging || m.chatViewport.YOffset() != before {
+			t.Fatal("窗口变化后仍有拖动残留")
+		}
+	})
+}
+
+func TestScrollbarSubcells(t *testing.T) {
+	m := scrollSample(120, 40, 5000)
+	h := m.metrics().bodyH
+	seen := map[string]bool{}
+	for i := 0; i <= 8; i++ {
+		m.chatViewport.SetYOffset(int(math.Round(float64(m.scrollLimit()*i) / float64((h-1)*8))))
+		cells := m.scrollbarDividers(h)
+		for _, cell := range cells {
+			if ansi.StringWidth(cell) != 1 {
+				t.Fatalf("滚动条宽度异常 %q", cell)
+			}
+		}
+		track := lipgloss.NewStyle().Background(scrollTrackColor).Render(" ")
+		if cells[h-1] != track {
+			t.Fatal("滑块外的轨道应连续填充背景色")
+		}
+		if i > 0 && i < 8 {
+			glyph := string([]rune("▇▆▅▄▃▂▁")[i-1])
+			top := lipgloss.NewStyle().Foreground(scrollThumbColor).Background(scrollTrackColor).Render(glyph)
+			bottom := lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor).Render(glyph)
+			if cells[0] != top || cells[1] != bottom {
+				t.Fatalf("滑块偏移 %d/8 时上下边缘未与轨道衔接", i)
+			}
+		}
+		seen[strings.Join(cells, "")] = true
 	}
-	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: 0}))
-	if !m.chatViewport.AtTop() {
-		t.Fatal("点击轨道起点应立即回到顶部")
-	}
-	drag := func(y int) tea.Cmd {
-		next, cmd := m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: y})
-		m = next.(model)
-		return cmd
-	}
-	if drag(h-1) == nil {
-		t.Fatal("长距离拖动没有过渡帧")
-	}
-	first := m.chatViewport.YOffset()
-	if drag(h-2) != nil || drag(0) != nil || m.chatViewport.YOffset() != first {
-		t.Fatal("同一帧内应合并鼠标移动")
-	}
-	m = mustModel(m.Update(m.chatScroll.id))
-	if m.chatViewport.YOffset() >= first {
-		t.Fatal("反向拖动后仍在向下滚动")
-	}
-	// 松手前最后一个移动事件丢失时也必须到达底部。
-	m = mustModel(m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
-	if !m.chatViewport.AtBottom() {
-		t.Fatal("未按松手位置落到底部")
-	}
-	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
-	drag(0)
-	stale := m.chatScroll.id
-	m = mustModel(m.Update(tea.WindowSizeMsg{Width: 90, Height: 36}))
-	before := m.chatViewport.YOffset()
-	m = mustModel(m.Update(stale))
-	if m.scrollbarDragging || m.chatViewport.YOffset() != before {
-		t.Fatal("窗口变化后仍有拖动残留")
+	if len(seen) != 9 {
+		t.Fatalf("移动一格应经过 8 个子步，实际 %d", len(seen)-1)
 	}
 }
 
-func TestChatWheelBurst(t *testing.T) {
-	for _, delta := range []int{3, 6} {
-		m := scrollSample(100, 30, 500)
-		m.chatViewport.MouseWheelDelta = delta
-		for i := 0; i < 10; i++ {
-			m = mustModel(m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown, Y: 2}))
+func TestScrollbarContinuousRetarget(t *testing.T) {
+	for _, gap := range []time.Duration{100, 125, 160, 199} {
+		gap *= time.Millisecond
+		t.Run(gap.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := scrollSample(120, 40, 5000)
+				h := m.metrics().bodyH
+				m.startScrollbar(0, h)
+				m.dragScrollbar(1, h)
+				time.Sleep(gap)
+				m.advanceChatScroll(m.chatScroll.id)
+				m.dragScrollbar(2, h)
+				time.Sleep(gap)
+				before, speed := m.chatScroll.motion.sample(time.Now())
+				if speed <= 0 {
+					t.Fatal("慢拖时在下一次跨行前提前停住")
+				}
+				if cmd := m.dragScrollbar(3, h); cmd != nil {
+					t.Fatal("连续拖动不应重复安排定时器")
+				}
+				after, nextSpeed := m.chatScroll.motion.sample(time.Now())
+				if before != after || math.Abs(nextSpeed-speed) > 1e-6 {
+					t.Fatal("更新同向目标时位置或速度突变")
+				}
+				m.dragScrollbar(0, h)
+				reversed, v := m.chatScroll.motion.sample(time.Now())
+				if reversed != after || v != 0 {
+					t.Fatal("反向时应保留当前位置并清除原方向速度")
+				}
+				pos, v := m.chatScroll.motion.sample(time.Now().Add(scrollFrame))
+				if pos >= reversed || v >= 0 {
+					t.Fatal("反向后应向新目标移动")
+				}
+			})
+		})
+	}
+}
+
+func TestScrollbarRestartsAfterPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := scrollSample(120, 40, 5000)
+		h := m.metrics().bodyH
+		m.startScrollbar(0, h)
+		m.dragScrollbar(1, h)
+		time.Sleep(200 * time.Millisecond)
+		m.advanceChatScroll(m.chatScroll.id)
+		m.dragScrollbar(2, h)
+		time.Sleep(fullTrackDuration)
+		m.advanceChatScroll(m.chatScroll.id)
+		if m.chatScroll.motion.active() {
+			t.Fatal("停顿后不应沿用上次跨行间隔")
 		}
-		if m.chatViewport.YOffset() != 1 {
-			t.Fatal("首帧应只前进一行")
+	})
+}
+
+func TestScrollbarPartialEdgeGrab(t *testing.T) {
+	m := scrollSample(120, 40, 5000)
+	h := m.metrics().bodyH
+	limit := m.scrollLimit()
+	half := int(math.Round(float64(limit) / float64(2*(h-1))))
+	for _, tc := range []struct{ start, grab, end, want int }{
+		{half, 1, h - 1, limit},
+		{limit - half, h - 2, 0, 0},
+	} {
+		m.resetChatInteraction()
+		m.chatViewport.SetYOffset(tc.start)
+		m.startScrollbar(tc.grab, h)
+		if m.chatViewport.YOffset() != tc.start {
+			t.Fatal("抓住局部覆盖格时发生跳动")
 		}
-		for i := 0; i < 4 && m.chatScroll.remaining != 0; i++ {
-			prev := m.chatViewport.YOffset()
-			m = mustModel(m.Update(m.chatScroll.id))
-			if d := m.chatViewport.YOffset() - prev; d < 1 || d > delta*4 {
-				t.Fatalf("连续滚轮位移过于集中 %d", d)
-			}
+		m.dragScrollbar(tc.end, h)
+		if m.chatScroll.motion.target != float64(tc.want) {
+			t.Fatalf("拖到轨道端点 %d 后未对齐正文端点", tc.end)
 		}
-		if m.chatViewport.YOffset() != delta*10 || m.chatScroll.remaining != 0 {
-			t.Fatal("连续滚动丢失位移或拖尾过长")
+	}
+}
+
+func TestScrollbarLastPartialCell(t *testing.T) {
+	for _, n := range []int{80, 5000} {
+		m := scrollSample(120, 40, n)
+		h := m.metrics().bodyH
+		track := m.chatTrack(h)
+		// 最后一个 1/8 格，滑块下缘恰好落在轨道末行。
+		m.chatScroll.motion = scrollMotion{duration: time.Second, position: float64(track.maxOffset) * (1 - 1/float64(8*track.travel))}
+		cells := m.scrollbarDividers(h)
+		top := lipgloss.NewStyle().Foreground(scrollThumbColor).Background(scrollTrackColor).Render("▁")
+		bottom := lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor).Render("▁")
+		if cells[h-track.thumb-1] != top || cells[h-1] != bottom {
+			t.Fatalf("滑块高度 %d 时末格未正确衔接", track.thumb)
 		}
 	}
 }

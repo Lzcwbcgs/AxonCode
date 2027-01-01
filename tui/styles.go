@@ -73,10 +73,11 @@ var (
 	}
 
 	// 预构造复用的基础样式（由 rebuildStyles 随主题刷新）
-	dividerStyle     = lipgloss.NewStyle().Foreground(borderColor)
-	inputPromptStyle = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
-	scrollTrackStyle = lipgloss.NewStyle().Foreground(scrollTrackColor)
-	scrollThumbStyle = lipgloss.NewStyle().Foreground(scrollThumbColor)
+	dividerStyle           = lipgloss.NewStyle().Foreground(borderColor)
+	inputPromptStyle       = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
+	scrollTrackStyle       = lipgloss.NewStyle().Background(scrollTrackColor)
+	scrollThumbStyle       = scrollTrackStyle.Foreground(scrollThumbColor)
+	scrollThumbBottomStyle = lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor)
 )
 
 const (
@@ -213,8 +214,9 @@ func applyTheme(dark bool) bool {
 func rebuildStyles() {
 	dividerStyle = lipgloss.NewStyle().Foreground(borderColor)
 	inputPromptStyle = lipgloss.NewStyle().Foreground(highlightColor).Bold(true)
-	scrollTrackStyle = lipgloss.NewStyle().Foreground(scrollTrackColor)
-	scrollThumbStyle = lipgloss.NewStyle().Foreground(scrollThumbColor)
+	scrollTrackStyle = lipgloss.NewStyle().Background(scrollTrackColor)
+	scrollThumbStyle = scrollTrackStyle.Foreground(scrollThumbColor)
+	scrollThumbBottomStyle = lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor)
 	paletteSelStyle = lipgloss.NewStyle().Foreground(selFgColor).Background(selBgColor).Bold(true)
 	paletteNameStyle = lipgloss.NewStyle().Foreground(strongFgColor).Bold(true)
 	paletteDescStyle = lipgloss.NewStyle().Foreground(dimColor)

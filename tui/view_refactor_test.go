@@ -227,7 +227,7 @@ func TestStreamingAndQueuedLayout(t *testing.T) {
 	mtr := m.metrics()
 	if m.chatViewport.TotalLineCount() <= m.chatViewport.Height() {
 		for y := 0; y < mtr.bodyH; y++ {
-			if strings.HasSuffix(ansi.Strip(lines[y]), "┃") {
+			if !strings.HasSuffix(ansi.Strip(lines[y]), " ") {
 				t.Fatalf("non-overflow chat should not draw scrollbar thumb on line %d", y)
 			}
 		}
@@ -241,7 +241,7 @@ func TestStreamingAndQueuedLayout(t *testing.T) {
 	overflowLines := strings.Split(ansi.Strip(m.View().Content), "\n")
 	hasThumb := false
 	for y := 0; y < m.metrics().bodyH; y++ {
-		if strings.HasSuffix(overflowLines[y], "┃") {
+		if !strings.HasSuffix(overflowLines[y], " ") {
 			hasThumb = true
 			break
 		}
