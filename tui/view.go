@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -528,9 +529,14 @@ func (m model) sandboxModalBlock() string {
 }
 
 func (m model) modelModalBlock() string {
+	opts := m.modelOptions()
+	for i, role := range opts {
+		_, entry := m.models.Selected(role)
+		opts[i] = fmt.Sprintf("%-5s  — %s", role, entry.Model)
+	}
 	return m.renderSelectModal(
 		T("model.modal.title"),
-		[]string{T("model.opt.auto"), T("model.opt.flash"), T("model.opt.pro")},
+		opts,
 		m.modelModalIdx,
 		T("model.footer"),
 		52,

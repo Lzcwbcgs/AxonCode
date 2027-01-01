@@ -417,7 +417,7 @@ body {
 /* 默认会话的删除按钮:置灰提示"不可删",但仍可点(点了弹 toast 说明,issue #141) */
 .session-menu button.danger.muted { opacity: .45; }
 
-/* ── 输入框上方的控制条:路由 / 权限 / 沙箱 / 工作模式,每项一颗胶囊 ── */
+/* ── 输入框上方的控制条:模型 / 权限 / 沙箱 / 工作模式,每项一颗胶囊 ── */
 .controls-bar {
   display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px;
   padding: 12px 20px 2px; background: var(--bg);

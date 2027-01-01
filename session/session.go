@@ -81,7 +81,7 @@ type stateFile struct {
 	PrefixSig   string         `json:"prefix_sig,omitempty"`   // hash(系统提示词+工具+mcp),重启检测前缀变化
 	PrefixModel string         `json:"prefix_model,omitempty"` // 上次实际发送用的 model ID(缓存按模型分,压缩需同模型才命中)
 	WorkingMode string         `json:"working_mode,omitempty"` // 工作模式 kp/openspec/sp(按会话保存,切会话时同步)。空 = 默认 kp
-	ModelPin    string         `json:"model_pin,omitempty"`    // /model 锁定 auto/flash/pro(按子会话保存,切会话时同步)。空 = auto
+	ModelPin    string         `json:"model_pin,omitempty"`    // /model 选择 flash/pro，空值沿用全局设置
 
 	// ShadowCut 影子热压(shadow checkpoint)的切点 —— history[:ShadowCut] 已被压进 shadow 文件,
 	// history[ShadowCut:] 是保留尾部。仅 >1h 冷重启时应用(见 tui 重启加载),0 = 无影子。
@@ -379,7 +379,7 @@ func (m *Manager) SaveModelPin(pin string) {
 	m.updateState(func(s *stateFile) { s.ModelPin = pin })
 }
 
-// LoadModelPin 读 /model 锁定;缺失返回空串(调用方归一为默认 auto)。
+// LoadModelPin 读 /model 锁定;缺失返回空串(调用方使用全局默认值)。
 func (m *Manager) LoadModelPin() string {
 	path := filepath.Join(m.convDir, "state.json")
 	data, err := os.ReadFile(path)

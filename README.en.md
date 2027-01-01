@@ -2,7 +2,7 @@
 
 # AxonCode
 
-**A single-binary Go AI coding agent with a built-in code graph, on-demand 10-language LSP, and zero-token-cost local model routing.**
+**A single-binary Go AI coding agent with a built-in code graph, on-demand 10-language LSP, and manual model selection.**
 
 Terminal TUI · Browser Web UI · Scriptable `exec` · DeepSeek, Kimi, Qwen & any OpenAI-compatible API
 
@@ -26,8 +26,8 @@ Most terminal coding agents rely on repeated `grep` guesses, lock you into a sin
 
 - **Real Code Intelligence, Not Blind Grep**
   Ships with a built-in multi-language code graph (`go/types` for Go) to query definitions, references, call chains, interface implementations, and impact analysis. Optionally discovers and **manages LSP servers on demand across 10 languages** (Go, TS/JS, Python, Rust, C/C++, Java, C#, PHP, HTML, CSS) with automatic post-edit diagnostics—no IDE required.
-- **Zero-Token-Cost Local Model Routing**
-  Built-in setup for **DeepSeek, Kimi, Qwen, Xiaomi MiMo**, or any OpenAI-compatible endpoint. Configure `flash` (fast/cheap) and `pro` (deep reasoning) independently—even across different providers—and let the local router dispatch tasks **without spending extra LLM tokens on routing**.
+- **Choose your model**
+  Configure `flash` and `pro` independently with `/config`. Use **DeepSeek, Kimi, Qwen, Xiaomi MiMo** or a custom OpenAI-compatible endpoint.
 - **Single Go Binary, First-Class Everywhere**
   Zero Node.js or Python runtime dependencies. Prebuilt binaries for Windows, macOS, and Linux (x64 & ARM64) with SHA256-verified one-line install and built-in `axoncode update`.
 - **Safe, Parallel, Repeatable Engineering**
@@ -37,7 +37,7 @@ Most terminal coding agents rely on repeated `grep` guesses, lock you into a sin
 | --- | --- |
 | **Distribution** | Single Go binary, zero runtime dependencies, built-in self-updater |
 | **Code Navigation & Diagnostics** | Built-in CodeGraph + on-demand 10-language managed LSP + post-edit diagnostics |
-| **Models & Cost Control** | Any OpenAI-compatible API + local zero-token `flash`/`pro` router |
+| **Model selection** | Switch with `/model` and save your choice per conversation |
 | **Interfaces** | Terminal TUI + browser Web panel + pipeline-friendly `exec` |
 | **Safety & Isolation** | Review / Auto / Plan modes + Native / Docker sandboxes |
 | **Extensibility** | MCP servers + Skills (compatible with `~/.claude/skills/` & `~/.agents/skills/`) + JS Workflows |
@@ -76,7 +76,7 @@ cd AxonCode
 go build -o axoncode .   # On Windows: go build -o axoncode.exe .
 ```
 
-> On Windows, if ONNX Runtime DLL initialization fails when using local routing or OCR, install the matching [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+> On Windows, if ONNX Runtime DLL initialization fails when using OCR, install the matching [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 
 </details>
 
@@ -87,7 +87,13 @@ cd /path/to/your/project
 axoncode
 ```
 
-On first launch, the wizard lets you choose a provider (DeepSeek, MiMo, Kimi, Qwen, or custom OpenAI-compatible API) and saves settings to `~/.axoncode/model.yaml`. Then give it a task:
+Choose a provider and enter your API key on first launch. Use `/config` to edit `~/.axoncode/model.yaml`. Each slot can have its own `base_url`, `model` and `api_key`.
+
+Use `/model` to see model IDs, enter `/model flash` or `/model pro`, or use the web model selector. New conversations inherit your last choice. Existing conversations keep their own. First use and legacy `auto` settings default to `flash`, falling back to `pro` if it is the only configured model.
+
+Chat, plan subtasks, exploration and compression use your selection. Workflows follow their scripts. The `/auto` permission mode is unchanged. No routing model is downloaded. OCR still downloads its assets on demand.
+
+Try this task:
 
 ```text
 Map out this project's architecture, locate the request entrypoints, and flag potential concurrency issues.
@@ -169,8 +175,7 @@ Switch sandboxes with `/sandbox` between `native` (OS-level isolation by default
 | Command | Purpose |
 | --- | --- |
 | `/config` / `/provider` | Configure or switch saved model providers |
-| `/model` / `/reasoning` | Select auto-routing, `flash`, `pro`, or tune reasoning params |
-| `/router-list-pro` / `/router-list-flash` | Inspect local routing examples (tune with `/router-add-*` / `/router-delete-*`) |
+| `/model` / `/reasoning` | Choose `flash` or `pro`, or tune reasoning parameters |
 | `/new` / `/sessions` / `/compact` | Start/switch sessions or compact long context |
 | `/lsp` | Manage installed LSP server versions |
 | `/sandbox` | Switch `native` / `docker` / `off` sandbox |

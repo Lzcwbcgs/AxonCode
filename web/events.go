@@ -28,7 +28,6 @@ type Event struct {
 	// model_switch
 	Role    string `json:"role,omitempty"`
 	ModelID string `json:"modelId,omitempty"`
-	Reason  string `json:"reason,omitempty"`
 
 	// models(全量模型名同步:/provider 切供应商后更新 flash/pro 展示名)
 	Flash string `json:"flash,omitempty"`
@@ -122,7 +121,7 @@ func toWebEvent(msg agent.Event) (Event, bool) {
 		ok := m.Success
 		return Event{Kind: "tool_result", Name: m.Name, Output: m.Output, Success: &ok}, true
 	case agent.ModelSwitchMsg:
-		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID, Reason: m.Reason}, true
+		return Event{Kind: "model_switch", Role: m.Role, ModelID: m.ModelID}, true
 	case agent.PlanCreatedMsg:
 		return Event{Kind: "plan", Plan: toPlanNodes(m.Plans), PlanKind: m.Kind}, true
 	case agent.TaskStatusMsg:

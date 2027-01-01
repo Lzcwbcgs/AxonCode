@@ -19,7 +19,7 @@ AxonCode는 프로젝트 디렉터리에서 실행됩니다. 자연어로 코드
 ## 주요 기능
 
 - **코드 탐색**: 내장 코드 그래프로 정의, 참조, 호출 관계, 구현 및 변경 영향 범위를 검색합니다. Go는 `go/types`로 분석합니다.
-- **모델 선택**: DeepSeek, Xiaomi MiMo, Kimi, Qwen 및 사용자 지정 OpenAI 호환 API를 지원합니다. flash와 pro를 각각 설정하고 로컬에서 라우팅합니다.
+- **모델 선택**: DeepSeek, Xiaomi MiMo, Kimi, Qwen 및 사용자 지정 OpenAI 호환 API를 지원합니다. flash와 pro를 각각 설정하고 직접 선택합니다.
 - **작업 실행**: Todo로 순차 작업을 추적하고 Plan DAG로 독립 작업을 병렬 실행하며 JavaScript Workflow로 반복할 절차를 저장합니다.
 - **세 가지 인터페이스**: 대화형 터미널, 브라우저 Web 패널, 스크립트와 파이프라인을 위한 `exec`를 제공합니다.
 - **세션 저장**: 대화와 도구 호출을 복구하고 여러 세션을 전환하며 긴 컨텍스트를 압축합니다.
@@ -31,7 +31,7 @@ AxonCode는 프로젝트 디렉터리에서 실행됩니다. 자연어로 코드
 ### 요구 사항
 
 - Windows, macOS 또는 Linux. 소스 빌드에는 [Go 1.25.8 이상](https://go.dev/dl/)이 필요합니다.
-- 지원되는 모델 서비스와 API 키. 로컬 라우팅과 OCR은 처음 사용할 때 모델을 다운로드합니다.
+- 지원되는 모델 서비스와 API 키. OCR은 처음 사용할 때 모델을 다운로드합니다.
 - Windows에서 ONNX Runtime DLL 초기화에 실패하면 아키텍처에 맞는 [Microsoft Visual C++ 런타임](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)을 확인하세요.
 
 ### 1. 가져오기 및 빌드
@@ -117,7 +117,7 @@ cat error.log | axoncode exec "이 오류 로그를 분석해 주세요"
 | --- | --- |
 | `/config` | 모델 공급자와 API 키 설정 |
 | `/provider` | 설정된 공급자 전환 |
-| `/model` | 자동 라우팅, flash 또는 pro 선택. `/model flash`도 사용 가능 |
+| `/model` | `/model flash` 또는 `/model pro`로 전환 |
 | `/reasoning` | flash / pro의 추론 매개변수를 각각 설정 |
 | `/new` / `/sessions` | 새 대화 생성 / 기존 대화 전환 |
 | `/compact` | 컨텍스트 수동 압축 |
@@ -142,7 +142,7 @@ Workflow는 JavaScript로 작성하며 `.axoncode/workflows/`에 저장할 수 �
 
 초기 설정은 DeepSeek, Xiaomi MiMo, Kimi, Qwen 및 사용자 지정 공급자를 지원합니다. `~/.axoncode/model.yaml`에서 flash와 pro에 각각 `base_url`, `model`, `api_key`, `max_tokens`, `context_window`를 지정할 수 있으며 서로 다른 공급자도 사용 가능합니다. `/config`로 설정한 공급자는 `~/.axoncode/provider.yaml`에 저장되어 `/provider`로 전환할 수 있습니다.
 
-자동 라우팅은 추가 LLM 호출 없이 로컬에서 시작 모델을 선택하며 라우팅 모델을 사용할 수 없으면 flash로 돌아갑니다. `/model`로 수동 선택하거나 `/router-list-pro`, `/router-list-flash`로 예시 문장을 확인하고 해당 `/router-add-*`, `/router-delete-*` 명령으로 조정할 수 있습니다. 설정은 `~/.axoncode/router.yaml`에 저장됩니다.
+`/model` 또는 웹 선택 메뉴에서 모델을 선택합니다. 새 대화는 마지막 선택을 따르고 기존 대화는 각자 선택한 모델을 유지합니다. 처음 사용하거나 이전 설정이 `auto`이면 `flash`를 사용하며, `pro`만 설정한 경우에는 `pro`를 사용합니다.
 
 ### MCP와 Skills
 
@@ -180,7 +180,7 @@ go test ./...
 
 | 디렉터리 | 역할 |
 | --- | --- |
-| `agent/` | 모델 통신, 도구 루프, 라우팅 및 작업 스케줄링 |
+| `agent/` | 모델 통신, 도구 루프, 작업 스케줄링 |
 | `app/`, `cli/`, `tui/`, `web/` | 애플리케이션 코어와 인터페이스 |
 | `tools/`, `codegraph/`, `ocr/` | 도구, 코드 그래프 및 로컬 OCR |
 | `config/`, `session/` | 모델 설정 및 세션 저장 |

@@ -71,12 +71,20 @@ type ModelEntry struct {
 	Vision bool
 }
 
-// ModelConfig 双模型配置。Flash 处理简单/查询型任务,Pro 处理复杂/规划型任务。
-// 入口路由(entry_router.go)决定本轮起手用哪个;每个 plan 节点也可以独立指定 model 字段。
+// ModelConfig holds the two user-configurable model slots.
 // 两个 entry 可以共用同一个 BaseURL/APIKey,只 Model 不同(常见场景);也可以完全分离。
 type ModelConfig struct {
 	Flash ModelEntry
 	Pro   ModelEntry
+}
+
+// Selected resolves a saved preference without inspecting the conversation.
+// Older "auto" preferences use Flash, or Pro if it is the only configured slot.
+func (m ModelConfig) Selected(pin string) (string, ModelEntry) {
+	if m.Pro.Model != "" && (pin == tools.RolePro || m.Flash.Model == "") {
+		return tools.RolePro, m.Pro
+	}
+	return tools.RoleFlash, m.Flash
 }
 
 // === Execution events ===
@@ -109,7 +117,6 @@ type ToolCallResultMsg struct { // 工具调用返回
 type ModelSwitchMsg struct {
 	Role    string // "flash" or "pro"
 	ModelID string // 实际 model id
-	Reason  string // 可选,描述路由依据(目前为空,B 方案静默路由)
 }
 
 // HistoryUpdateMsg 让 UI 用最新的 history 替换本地副本(包含 assistant tool_calls / tool 结果)
@@ -649,7 +656,7 @@ func StartStream(
 	workspace string,
 	skillCatalog string, // 见下方 system prompt 注入逻辑;空串表示当前没有 skill
 	summary string, // 会话压缩摘要,垫在 system prompt 末尾;空串表示尚未压缩
-	forceRole string, // 用户锁定的模型角色("flash"/"pro");空串或 "auto" 表示走语义路由
+	forceRole string,
 	workingMode WorkingMode, // 工作模式:每轮把对应 skill 引导追加到最后一条 user 消息(renderWorkingMode)
 ) <-chan Event {
 	ctx = tools.EnsureFileVersions(ctx)
@@ -668,43 +675,13 @@ func StartStream(
 			}
 		}
 		if workspace != "" {
-			// 在首轮注入 system 提示:当前工作目录 + 任务拆解 + plan 节点的 model 选择指南。
-			// 入口模型已经由 RouteEntry 决定(flash 或 pro);模型自行判断要不要 CreatePlan 拆任务。
 			if len(convo) == 0 || convo[0].Role != "system" {
 				sysBase := BuildSystemPrompt(workspace, skillCatalog, summary)
 				convo = append([]ChatMessage{{Role: "system", Content: sysBase}}, convo...)
 			}
 		}
 
-		// 当前活跃角色,起手 flash。升级到 pro 后不回头。
-		role := tools.RoleFlash
-		currentEntry := models.Flash
-		if currentEntry.Model == "" {
-			currentEntry = models.Pro // 退化:flash 未设时,直接用 pro
-			role = tools.RolePro
-		}
-
-		// 起手模型选择:
-		//   - forceRole=flash/pro:用户用 /model 锁定,直接定死,绕过自动路由;
-		//   - 否则(""/auto):入口语义路由(纯本地、零延迟、无 LLM)——与样板句语义相近 /
-		//     消息 > 500 字 → pro,否则 flash。语义模型没就绪时不判,起手 flash。
-		// 无论哪种,本轮锁定该模型,主循环不再自动切换。
-		switch forceRole {
-		case tools.RoleFlash:
-			if models.Flash.Model != "" {
-				role, currentEntry = tools.RoleFlash, models.Flash
-			}
-		case tools.RolePro:
-			if models.Pro.Model != "" {
-				role, currentEntry = tools.RolePro, models.Pro
-			}
-		default:
-			if latestUserTask != "" && models.Pro.Model != "" {
-				if RouteEntry(latestUserTask) == "pro" {
-					role, currentEntry = tools.RolePro, models.Pro
-				}
-			}
-		}
+		role, currentEntry := models.Selected(forceRole)
 		ch <- ModelSwitchMsg{Role: role, ModelID: currentEntry.Model}
 
 		toolSpecs := buildToolSpecs(mode)
@@ -933,7 +910,6 @@ func StartStream(
 			//   - CreatePlan         → 解析后产 PlanCreatedMsg,触发 DAG 调度(派并发子 agent)
 			//   - Todo               → 解析后产 PlanCreatedMsg 刷新可见清单,主 agent 自己执行,不派子 agent
 			//   - UpdatePlanStatus   → 解析后产 TaskStatusMsg,UI 更新单项状态
-			//   - SwitchModel        → 改本轮 currentEntry / role,通过 ModelSwitchMsg 通知 UI
 			// 拦截后仍要给 LLM 一个 fake tool result,让 OpenAI 工具循环能正常推进。
 			// pendingImageInjects:本轮被 redirect 的 OCR(视觉模型 + 真实外部图)对应的图片路径,
 			// 在 tc 循环收尾处统一追加成带图 user 消息,让模型下一轮直接看图(见 case "OCR",issue #194)。
@@ -1003,14 +979,17 @@ func StartStream(
 					if perr != nil {
 						result = tools.ToolResult{Output: perr.Error(), Success: false}
 					} else {
-						// 1. 通知 UI 渲染 plan 树
+						// 仅供 UI 展示，计划节点执行时直接使用本轮的 currentEntry。
+						for i := range plans {
+							plans[i].Model = role
+						}
 						ch <- PlanCreatedMsg{Plans: plans, Kind: "createplan"}
 						// 2. 拍平成 DAG 节点并同步执行
 						nodes := flattenPlans(plans)
 						exec := func(n *schedulerNode, preds map[string]string) (string, error) {
 							res := runSubAgent(ctx, subAgentInput{
 								Models:       models,
-								Entry:        resolveModelEntry(n.Model, models),
+								Entry:        currentEntry,
 								NodeID:       n.ID,
 								NodeTitle:    n.Title,
 								UserTask:     latestUserTask,
@@ -1026,7 +1005,6 @@ func StartStream(
 							return res.Summary, nil
 						}
 						final := runDAG(ctx, nodes, exec, ch)
-						// 3. 拼汇总 ToolResult 给 pro,让它写最终给用户的总结
 						var summary strings.Builder
 						fmt.Fprintf(&summary, "已执行完毕,共 %d 个节点。\n", len(final))
 						successCount := 0
@@ -1080,36 +1058,6 @@ func StartStream(
 							Success: true,
 						}
 					}
-				case "SwitchModel":
-					// 单向升级到 pro。已经在 pro 是 no-op,flash → pro 实际换 currentEntry。
-					// 切换立即生效:本轮工具循环下一次 streamOnce 用新 entry。
-					reason := parseSwitchModelReason(tc.Function.Arguments)
-					if forceRole == tools.RoleFlash {
-						// 用户用 /model flash 锁定,模型无权越权升级。
-						result = tools.ToolResult{
-							Output:  "用户已锁定 flash 模型(/model flash),忽略本次升级,继续用 flash 完成任务。",
-							Success: true,
-						}
-					} else if role == tools.RolePro {
-						result = tools.ToolResult{
-							Output:  "已经在 pro 模型,无需切换。继续完成任务即可。",
-							Success: true,
-						}
-					} else if models.Pro.Model == "" {
-						result = tools.ToolResult{
-							Output:  "pro 模型未配置(model.yaml 里 pro.model 为空),无法升级。继续用 flash 处理。",
-							Success: false,
-						}
-					} else {
-						role = tools.RolePro
-						currentEntry = models.Pro
-						// 工具表不随角色变(各角色一致),无需重算 toolSpecs。
-						ch <- ModelSwitchMsg{Role: role, ModelID: currentEntry.Model, Reason: reason}
-						result = tools.ToolResult{
-							Output:  fmt.Sprintf("已切到 pro 模型 (%s)。本轮剩余请求 + reasoning 用 pro 处理。", currentEntry.Model),
-							Success: true,
-						}
-					}
 				case "OCR":
 					if prev, done := priorOCRResult(tc.Function.Arguments, convo); done {
 						// 同一图片路径已 OCR 过 → 别重复:路径赖在历史里,模型会反复 OCR、用户喊停也拦不住(issue #146)。
@@ -1142,13 +1090,12 @@ func StartStream(
 					}
 				case "Explore":
 					// 派只读探索子 agent:在独立上下文里搜索本地代码库或外部仓库/网页,只回结论。
-					// 用 flash 跑(便宜,搜索不是推理);独立上下文不污染主会话。详见 agent/explore.go。
 					task, thoroughness := parseExploreArgs(tc.Function.Arguments)
 					if strings.TrimSpace(task) == "" {
 						result = tools.ToolResult{Output: "Explore 需要 task 参数(要探索的问题 / 要带回的结论)。", Success: false}
 					} else {
 						summary, eerr := runExplore(ctx, exploreInput{
-							Entry:        resolveModelEntry("flash", models),
+							Entry:        currentEntry,
 							Task:         task,
 							Thoroughness: thoroughness,
 							Workspace:    workspace,
@@ -1781,7 +1728,7 @@ func (call *authorizedCall) run(lastFile *string, diagnose func(context.Context,
 			*lastFile = strings.TrimSpace(path)
 		}
 	}
-	// 纵深防御:Executor 为 nil 的工具(SwitchModel / CreatePlan 等)预期在主/子 agent
+	// 纵深防御:Executor 为 nil 的工具(CreatePlan 等)预期在主/子 agent
 	// 工具循环里被拦截,不应该走到这里。一旦走到,直接调 nil 会段错误整个进程崩。
 	// 退而返回失败给 LLM,让它自纠或交给上层重试,而不是 panic。
 	if t.Executor == nil && t.ExecuteContext == nil {

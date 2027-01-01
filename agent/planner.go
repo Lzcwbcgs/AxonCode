@@ -22,7 +22,7 @@ const (
 type PlanItem struct {
 	ID        string   `json:"id"`
 	Title     string   `json:"title"`
-	Model     string   `json:"model"`      // "flash" | "pro"
+	Model     string   `json:"model"`      // 展示用的模型角色，来自当前会话或工作流步骤。
 	DependsOn []string `json:"depends_on"` // 依赖的其他 plan ID
 
 	// 运行时字段 — LLM 看不到,axoncode 内部状态机驱动
@@ -165,16 +165,6 @@ func parseUpdatePlanStatusArgs(rawArgs string) (id string, status PlanStatus, su
 		return
 	}
 	return p.ID, status, p.Summary, nil
-}
-
-// parseSwitchModelReason 从 SwitchModel 工具调用 args 里抠 reason 字段。
-// 解析失败 / 字段缺失 → 返回空串(允许 LLM 不写 reason,只是 UI 提示更含糊)。
-func parseSwitchModelReason(rawArgs string) string {
-	var p struct {
-		Reason string `json:"reason"`
-	}
-	_ = json.Unmarshal([]byte(rawArgs), &p)
-	return p.Reason
 }
 
 // parseExploreArgs 取 Explore 工具参数:task(要探索的问题)+ thoroughness(深度,可空)。

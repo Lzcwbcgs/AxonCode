@@ -44,7 +44,7 @@ type Server struct {
 	OnSwitchSession  func(id string)        // 切换会话(/sessions 点击)
 	OnRenameSession  func(id, title string) // 重命名会话
 	OnDeleteSession  func(id string)        // 删除会话
-	OnSetModel       func(role string)      // 路由 auto/flash/pro
+	OnSetModel       func(role string)      // 模型 flash/pro
 	OnSetMode        func(mode string)      // 权限模式 plan/auto/review
 	OnSetSandbox     func(mode string)      // 沙箱 off/native/docker
 	OnSetWorkingMode func(mode string)      // 工作模式 karpathy/openspec/superpowers

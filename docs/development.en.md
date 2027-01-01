@@ -4,7 +4,7 @@
 
 | Directory | Responsibility |
 | --- | --- |
-| `agent/` | Model interaction, tool loop, local routing, and task scheduling |
+| `agent/` | Model interaction, tool loop, model selection, and task scheduling |
 | `app/`, `cli/`, `tui/`, `web/` | Application core and terminal / Web / CLI interfaces |
 | `tools/`, `codegraph/`, `ocr/` | Tools, code graph, and local PaddleOCR |
 | `internal/lsp/` | LSP discovery, on-demand installation, version management, and process pool |

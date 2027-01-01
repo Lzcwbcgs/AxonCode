@@ -38,7 +38,7 @@ func modeBadgeColor(mode agent.AgentMode) color.Color {
 }
 
 // renderStatusBar 渲染输入框底部的科学状态栏（0 / 1 / 2 行，无 ASCII logo）。
-//   - Row 1：权限模式 · 当前模型[路由] · 工作区(会话)  <--->  上下文进度条 · 占用/窗口 · 缓存命中 · 输出
+//   - Row 1：权限模式 · 当前模型[模型槽位] · 工作区(会话)  <--->  上下文进度条 · 占用/窗口 · 缓存命中 · 输出
 //   - Row 2：供应商 · 余额 · 沙箱 · 工作模式 · 代码图谱 · 任务进度  <--->  版本(升级提示) · /help
 //
 // 所有字段均按终端宽度自适应渐进折叠，保证任意宽度下不换行、不溢出、视觉对齐。
@@ -66,7 +66,7 @@ func (m model) statusBarPrimaryRow(width int) string {
 	sep := lipgloss.NewStyle().Foreground(subtleColor).Render(" · ")
 	modeBadge := lipgloss.NewStyle().Foreground(modeBadgeColor(m.mode)).Bold(true).Render("▸ " + string(m.mode))
 
-	// 当前模型 + 路由策略
+	// 当前模型 + 模型槽位
 	curModel := m.activeModelID
 	if i := strings.LastIndexByte(curModel, '/'); i >= 0 {
 		curModel = curModel[i+1:]
@@ -76,7 +76,7 @@ func (m model) statusBarPrimaryRow(width int) string {
 	}
 	routing := m.modelPin
 	if routing == "" {
-		routing = "auto"
+		routing = "flash"
 	}
 	routingColor := dimColor
 	if routing == "pro" {

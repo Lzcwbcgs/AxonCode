@@ -179,7 +179,7 @@
           <label class="ctl">
             <span class="ctl-label">{{ t('panel.routing') }}</span>
             <select :value="routing" @change="setModel($event.target.value)">
-              <option v-for="o in routingOptions" :key="o" :value="o">{{ o }}</option>
+              <option v-for="o in routingOptions" :disabled="!models[o]" :key="o" :value="o">{{ o }} · {{ models[o] }}</option>
             </select>
           </label>
           <label class="ctl">

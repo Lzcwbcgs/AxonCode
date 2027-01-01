@@ -681,7 +681,7 @@
           DeepSeek 原生的终端编程 agent
         </h1>
         <p class="tagline reveal reveal-d2">
-          单二进制 · 内置代码图谱 · 本地 OCR&nbsp;&nbsp;·&nbsp;&nbsp;零延迟关键词路由<br />
+          单二进制 · 内置代码图谱 · 本地 OCR&nbsp;&nbsp;·&nbsp;&nbsp;手动选择模型<br />
           长会话实测 ~99% 缓存命中，几乎不为重复的上下文付费<span class="cursor"></span>
         </p>
         <div class="hero-actions reveal reveal-d3">
@@ -725,7 +725,7 @@
         <span class="section-label reveal">对比</span>
         <h2 class="reveal reveal-d1">主流 agent 的痛点，AxonCode 的解法</h2>
         <p class="section-sub reveal reveal-d2">
-          传统方案在上下文恢复、缓存利用、路由延迟上各有妥协。AxonCode 从底层重新设计。
+          传统方案在上下文恢复、缓存利用、模型选择上各有妥协。AxonCode 从底层重新设计。
         </p>
         <table class="pain-table reveal reveal-d3">
           <thead>
@@ -742,11 +742,6 @@
               <td class="vs-new"><span class="vs-badge vs-badge-new">完整 fidelity</span>gob 二进制持久化，LLM 无缝续接，重启后跟没断过一样</td>
             </tr>
             <tr>
-              <td>模型路由延迟 &amp; 成本</td>
-              <td class="vs-old"><span class="vs-badge vs-badge-old">LLM 分类</span>每次用户输入先调一次 LLM 决定路由，额外消耗 token + 延迟</td>
-              <td class="vs-new"><span class="vs-badge vs-badge-new">零延迟</span>纯本地关键词匹配 + 长度判定，5 语言覆盖，路由零 token 消耗</td>
-            </tr>
-            <tr>
               <td>DeepSeek 硬盘缓存</td>
               <td class="vs-old"><span class="vs-badge vs-badge-old">频繁 miss</span>tools 数组随模式切换而变，system prompt 版本不一致导致前缀漂移</td>
               <td class="vs-new"><span class="vs-badge vs-badge-new">前缀稳定</span>tools 全模式恒定；system prompt 版本感知，gob 恢复时自动替换为当前版本</td>
@@ -754,7 +749,7 @@
             <tr>
               <td>复杂任务调度</td>
               <td class="vs-old"><span class="vs-badge vs-badge-old">串行等待</span>多步任务步步等待，无法利用并发加速</td>
-              <td class="vs-new"><span class="vs-badge vs-badge-new">DAG 并发</span>LLM 拆 DAG → axoncode 按依赖并行跑子 agent，节点独立选模型</td>
+              <td class="vs-new"><span class="vs-badge vs-badge-new">DAG 并发</span>LLM 拆 DAG → axoncode 按依赖并行跑子 agent，节点沿用所选模型</td>
             </tr>
             <tr>
               <td>代码导航 &amp; 理解</td>
@@ -806,10 +801,9 @@
           </div>
           <div class="feat-card reveal reveal-d2">
             <div class="feat-icon">⚡</div>
-            <h3>双模型零延迟路由</h3>
+            <h3>自定义模型</h3>
             <p>
-              flash 接机械单步、pro 处理复杂任务。关键词 + 长度判定，纯本地执行，
-              覆盖中/英/日/韩。路由不花一分 token，起手就是正确答案。
+              用 /config 配置 flash 和 pro，通过 /model 手动选择。新会话沿用上次选择。
             </p>
           </div>
           <div class="feat-card reveal reveal-d3">
@@ -817,7 +811,7 @@
             <h3>顺序 Todo + 并发 Plan DAG</h3>
             <p>
               多步顺序任务用可见待办清单逐步勾选，进度实时可见；可并行的独立子任务
-              拆成 DAG，axoncode 按依赖并发跑子 agent，每个节点独立选 flash / pro。
+              拆成 DAG，axoncode 按依赖并发跑子 agent，节点沿用当前模型。
             </p>
           </div>
           <div class="feat-card reveal reveal-d4">
@@ -909,7 +903,6 @@
           <div class="tool-chip reveal reveal-d1"><span class="chip-icon">👀</span> OCR</div>
           <div class="tool-chip reveal reveal-d2"><span class="chip-icon">🧠</span> Memory</div>
           <div class="tool-chip reveal reveal-d1"><span class="chip-icon">📜</span> LoadSkill</div>
-          <div class="tool-chip reveal reveal-d2"><span class="chip-icon">🚀</span> SwitchModel</div>
           <div class="tool-chip reveal reveal-d1"><span class="chip-icon">📋</span> CreatePlan</div>
           <div class="tool-chip reveal reveal-d2"><span class="chip-icon">📌</span> Todo</div>
         </div>
@@ -932,8 +925,8 @@
           </div>
           <span class="arch-arrow">→</span>
           <div class="arch-node" style="border-color: rgba(0, 229, 65, 0.3);">
-            <div class="n-title">Keyword Router</div>
-            <div class="n-sub">本地零延迟 → flash / pro</div>
+            <div class="n-title">模型选择</div>
+            <div class="n-sub">/model flash 或 /model pro</div>
           </div>
           <span class="arch-arrow">→</span>
           <div class="arch-node">

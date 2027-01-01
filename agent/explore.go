@@ -41,7 +41,7 @@ func buildExploreToolSpecs() []tools.OpenAIToolSpec {
 
 // exploreInput 是一次 Explore 调用的依赖。由主 agent 工具循环拦截 Explore 时构造。
 type exploreInput struct {
-	Entry        ModelEntry // 跑探索用的模型连接参数(默认 flash,便宜)
+	Entry        ModelEntry // 跑探索用的模型连接参数
 	Task         string     // 上层要探索的问题 / 要带回的结论
 	Thoroughness string     // 详尽程度:quick / medium / thorough(空 = medium)
 	Workspace    string

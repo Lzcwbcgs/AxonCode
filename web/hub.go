@@ -69,9 +69,9 @@ type Snapshot struct {
 	// (reasoning_content)会作为 role=="thinking" 的消息内联进 Messages(排在其后的回复之前)。
 	ShowThinking bool `json:"showThinking,omitempty"`
 
-	// 控制态,与 TUI 对齐:路由 / 权限模式 / 沙箱 / 工作模式 / 代码图谱状态 + 会话列表。
+	// 控制态,与 TUI 对齐:模型 / 权限模式 / 沙箱 / 工作模式 / 代码图谱状态 + 会话列表。
 	Vendor      string        `json:"vendor"`      // 模型厂商(api host)
-	Routing     string        `json:"routing"`     // auto | flash | pro(模型路由 pin)
+	Routing     string        `json:"routing"`     // flash | pro
 	Mode        string        `json:"mode"`        // plan | auto | review
 	Sandbox     string        `json:"sandbox"`     // off | native | docker
 	WorkingMode string        `json:"workingMode"` // karpathy | openspec | superpowers
@@ -111,7 +111,7 @@ func NewHub(flashModel, proModel, workspace, lang string) *Hub {
 			Lang:      lang,
 			Sessions:  []SessionInfo{},
 			// 占位默认值;TUI 启动时会广播权威控制态覆盖它们。
-			Routing:     "auto",
+			Routing:     "flash",
 			Mode:        "review",
 			Sandbox:     "native",
 			WorkingMode: "karpathy",
@@ -149,6 +149,9 @@ func (h *Hub) SetModels(flash, pro, activeRole string) {
 	}
 	h.mu.Lock()
 	h.snap.Models = ModelsInfo{Flash: flash, Pro: pro, ActiveRole: activeRole}
+	if activeRole != "" {
+		h.snap.Routing = activeRole
+	}
 	ev := Event{Kind: "models", Flash: flash, Pro: pro}
 	if activeRole != "" {
 		ev.Role = activeRole
@@ -380,6 +383,7 @@ func (h *Hub) apply(ev Event) Event {
 	case "routing":
 		if ev.Text != "" {
 			h.snap.Routing = ev.Text
+			h.snap.Models.ActiveRole = ev.Text
 		}
 
 	case "mode":

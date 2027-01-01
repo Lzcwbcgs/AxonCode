@@ -99,16 +99,12 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 			}
 		}
 	}
-	pin := ModelPinDefault()
-	if pin == "flash" && models.Flash.Model == "" || pin == "pro" && models.Pro.Model == "" {
-		pin = "auto"
-	}
 	for _, entry := range []*agent.ModelEntry{&models.Flash, &models.Pro} {
 		if c, ok := Settings().ModelCaps[entry.Model+"@"+entry.BaseURL]; ok {
 			entry.Vision = c.Vision
 		}
 	}
-	svc := New(runner.Request{Models: models, Workspace: wd, SkillCatalog: skillCatalog, Session: sess, ForceRole: pin}, true, pending)
+	svc := New(runner.Request{Models: models, Workspace: wd, SkillCatalog: skillCatalog, Session: sess}, true, pending)
 	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: &Skills{loader: loader, owner: svc}, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr, Orphaned: orphaned}, nil
 }
 
@@ -158,4 +154,10 @@ func prepareTools(wd, home string, models agent.ModelConfig) (*skill.Loader, str
 
 	agent.RefreshPreferences(wd)
 	return loader, skillCatalog
+}
+
+func (w *Workspace) Start() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.probeVision()
 }

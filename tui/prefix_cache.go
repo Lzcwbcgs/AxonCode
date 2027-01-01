@@ -4,13 +4,9 @@ import "axoncode/agent"
 
 // compactCtxWin 返回压缩基准窗口 —— 所有"上下文占了多少"的判断都必须用它,包括:
 // 压缩触发线、影子压缩档位、以及右栏那个百分比的分母。
-//
-// 取 Pro 的窗口:压缩阈值是整个会话的全局属性,而 flash/pro 会在会话里来回切,
-// 按"当前活跃模型"取会让同一段历史在不同轮显示出不同的占用率。曾经右栏就是这么取的,
-// 结果 pro=512K / flash=128K 的配置下,压缩把上下文砍到 17% 后右栏仍显示 71%(issue #232)。
-// Pro 未配置时退 65536 —— 与既有各处的兜底值保持一致。
 func (m *model) compactCtxWin() int {
-	if w := m.models.Pro.ContextWindow; w > 0 {
+	_, entry := m.models.Selected(m.modelPin)
+	if w := entry.ContextWindow; w > 0 {
 		return w
 	}
 	return 65536

@@ -96,7 +96,7 @@ const I18N = {
     'session.delete.default_hint': '默认会话不可删除',
     'confirm.ok': '确定',
     'confirm.cancel': '取消',
-    'panel.routing': '模型路由',
+    'panel.routing': '模型选择',
     'panel.mode': '权限模式',
     'panel.sandbox': '沙箱',
     'panel.workingmode': '工作模式',
@@ -187,7 +187,7 @@ const I18N = {
     'session.delete.default_hint': 'The default conversation cannot be deleted',
     'confirm.ok': 'Confirm',
     'confirm.cancel': 'Cancel',
-    'panel.routing': 'Routing',
+    'panel.routing': 'Model selection',
     'panel.mode': 'Permission',
     'panel.sandbox': 'Sandbox',
     'panel.workingmode': 'Working Mode',
@@ -202,7 +202,7 @@ const I18N = {
 };
 
 // 控制项可选值(与 TUI / 后端一致)。
-const ROUTING_OPTIONS = ['auto', 'flash', 'pro'];
+const ROUTING_OPTIONS = ['flash', 'pro'];
 const MODE_OPTIONS = ['plan', 'auto', 'review'];
 const SANDBOX_OPTIONS = ['off', 'native', 'docker'];
 const WORKING_MODE_OPTIONS = ['karpathy', 'openspec', 'superpowers'];
@@ -245,7 +245,7 @@ createApp({
       lang: 'zh',  // 跟 TUI 同步
       // 控制态(对齐 TUI),由快照 / 增量事件同步
       vendor: '',
-      routing: 'auto',
+      routing: 'flash',
       mode: 'review',
       sandbox: 'native',
       workingMode: 'karpathy',
@@ -357,7 +357,6 @@ createApp({
         case 'Fetch': v = a.url; break;
         case 'LoadSkill': v = a.name; break;
         case 'Bash': v = a.command; break;
-        case 'SwitchModel': v = a.reason; break;
         case 'Memory': v = Array.isArray(a.keywords) ? a.keywords.join(' ') : ''; break;
         case 'UpdatePlanStatus':
           v = a.id && a.status ? `${a.id} → ${a.status}` : (a.id || ''); break;
@@ -833,9 +832,9 @@ createApp({
           if (ev.role) this.models.activeRole = ev.role;
           break;
         case 'models':
-          if (ev.flash) this.models.flash = ev.flash;
-          if (ev.pro) this.models.pro = ev.pro;
-          if (ev.role) this.models.activeRole = ev.role;
+          if (ev.flash !== undefined) this.models.flash = ev.flash;
+          if (ev.pro !== undefined) this.models.pro = ev.pro;
+          if (ev.role) this.routing = this.models.activeRole = ev.role;
           break;
         case 'plan':
           // createplan → 步骤;todo / 其它 → 计划(对齐 TUI 与后端 hub)
@@ -901,7 +900,7 @@ createApp({
           if (ev.text) this.vendor = ev.text;
           break;
         case 'routing':
-          if (ev.text) this.routing = ev.text;
+          if (ev.text) this.routing = this.models.activeRole = ev.text;
           break;
         case 'mode':
           if (ev.text) this.mode = ev.text;

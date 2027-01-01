@@ -285,10 +285,7 @@ func runWorkflowEmitting(
 		if label == "" {
 			label = snippetText(call.Prompt, 48)
 		}
-		modelTag := "flash" // 节点模型标签:脚本指定 pro 才显示 pro,否则默认 flash
-		if strings.EqualFold(strings.TrimSpace(call.Model), "pro") {
-			modelTag = "pro"
-		}
+		modelTag, entry := models.Selected(strings.ToLower(strings.TrimSpace(call.Model)))
 		phaseName := firstNonEmpty(call.Phase, "agent")
 		if depth > 0 {
 			phaseName = script.Name + " / " + phaseName // 子 workflow 步骤归到「子名 / 阶段」组,与父步骤区分
@@ -305,7 +302,7 @@ func runWorkflowEmitting(
 		}
 		res := runSubAgent(actx, subAgentInput{
 			Models:       models,
-			Entry:        resolveModelEntry(call.Model, models),
+			Entry:        entry,
 			NodeID:       id,
 			NodeTitle:    call.Prompt,
 			UserTask:     "workflow: " + script.Name,

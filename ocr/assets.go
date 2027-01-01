@@ -289,16 +289,7 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// === 供其它模块复用的导出入口 ===
-//
-// ORT 动态库的下载/解压/命名在各平台都不一样(见 ort_*.go),而且版本要跟 purego 绑定的
-// 那份对齐。语义路由(agent/router)也要跑 ONNX,与其复制一份、以后两处各自漂移,
-// 不如把这里已经调通的东西导出去共用 —— 库只下一次,放同一个 cacheDir。
-
-// ORTLibName 返回当前平台的 ONNX Runtime 动态库文件名。
-func ORTLibName() string { return ortLibName }
-
-// EnsureORT 供 OCR 和语义路由共用。仅在缓存缺失时联网。
+// EnsureORT prepares the OCR runtime, downloading only on cache miss.
 func EnsureORT(cacheDir string, onProgress ProgressFunc) error {
 	return currentORT.ensure(cacheDir, onProgress)
 }

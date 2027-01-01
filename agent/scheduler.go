@@ -10,7 +10,6 @@ import (
 type schedulerNode struct {
 	ID        string
 	Title     string
-	Model     string // "flash" | "pro" (PlanItem.Model 或 TaskItem.Model)
 	DependsOn []string
 
 	// 运行时
@@ -32,7 +31,6 @@ func flattenPlans(plans []PlanItem) []schedulerNode {
 		nodes = append(nodes, schedulerNode{
 			ID:        p.ID,
 			Title:     p.Title,
-			Model:     p.Model,
 			DependsOn: append([]string(nil), p.DependsOn...),
 		})
 	}

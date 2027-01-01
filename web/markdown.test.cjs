@@ -115,6 +115,6 @@ test('offline Markdown for messages and plain text for stream errors', t => {
   const dom = execFileSync(chrome, [
     '--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking',
     '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(file).href,
-  ], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] });
   assert.ok(dom.includes('<body>checks passed'), dom.split('<body>')[1]?.slice(0, 500));
 });

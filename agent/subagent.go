@@ -132,7 +132,7 @@ func structuredReply(content string, calls []ToolCall, finish string, truncated 
 //
 // 行为:
 //   - 独立 history,只含 system prompt + 用户原始任务 + 节点 title
-//   - 工具表与主 agent 一致;不该用的 CreatePlan/Todo/SwitchModel 靠系统提示词禁止 + nil-Executor 兜底(见 buildSubAgentToolSpecs)
+//   - 工具表与主 agent 一致;不该用的 CreatePlan/Todo 靠系统提示词禁止 + nil-Executor 兜底(见 buildSubAgentToolSpecs)
 //   - UpdatePlanStatus 调用被吞掉,scheduler 才是状态真实来源
 //   - 不向 TUI 发 TokenMsg / ToolCallStartMsg 等可见事件,子 agent 中间过程完全隐藏
 //   - 最终 assistant content 作为 Summary 返回;失败 → Err
@@ -151,7 +151,7 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 	// 安全/模式规则和 skill 目录(LoadSkill 因此可用)。专属部分放尾部,只有它是 miss。
 	var sb strings.Builder
 	sb.WriteString(coreSystemPrompt(in.Workspace, in.SkillCatalog))
-	sb.WriteString("\n\n# 子 agent 任务\n你是 axoncode 的子 agent,只负责完成下面这一项,禁止 CreatePlan / Todo / SwitchModel / Workflow(只做被分派的事,不要再拆分、维护待办、换模型或创建运行 workflow)。")
+	sb.WriteString("\n\n# 子 agent 任务\n你是 axoncode 的子 agent,只负责完成下面这一项,禁止 CreatePlan / Todo / Workflow(只做被分派的事,不要再拆分、维护待办或创建运行 workflow)。")
 	sb.WriteString("\n- 用户的原始任务背景: ")
 	sb.WriteString(in.UserTask)
 	sb.WriteString("\n- 你这一项的具体目标: ")
@@ -342,25 +342,4 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 			}
 		}
 	}
-}
-
-// resolveModelEntry 把 plan/task 里 "flash" / "pro" 字符串映射到 ModelConfig 里的完整 entry。
-// roleHint 解析:
-//   - "pro" / "Pro" → 返回 cfg.Pro(若有 model id)
-//   - "flash" / "" / 其他 → 返回 cfg.Flash(若有 model id),否则退到 cfg.Pro
-//
-// 兜底逻辑保证不会返回空 entry,即使节点的 model 字段误填也能跑。
-func resolveModelEntry(roleHint string, cfg ModelConfig) ModelEntry {
-	switch strings.ToLower(strings.TrimSpace(roleHint)) {
-	case "pro":
-		if cfg.Pro.Model != "" {
-			return cfg.Pro
-		}
-	case "flash", "":
-		// 走默认
-	}
-	if cfg.Flash.Model != "" {
-		return cfg.Flash
-	}
-	return cfg.Pro
 }

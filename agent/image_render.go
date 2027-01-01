@@ -45,8 +45,7 @@ type imageTurn struct {
 //   - vision=true  → 文本(去掉 [Image #N])+ 各图 base64 image_url,模型直接看图;
 //   - vision=false → [Image #N] 替换成图片绝对路径放进文本,模型用 img_ocr 按路径识别。
 //
-// 入口路由和中途 SwitchModel 都走这里 —— 同一条带图消息,发给视觉模型是 base64、发给非视觉模型
-// 是路径+OCR,所以模型中途从视觉切到非视觉也不会因带着 base64 被 4xx 拒掉。
+// 每轮按所选模型的视觉能力渲染图片，非视觉模型使用路径和 OCR。
 func (turn *imageTurn) renderConvoImages(convo []ChatMessage, vision bool) ([]ChatMessage, error) {
 	turn.visible = nil
 	current := -1

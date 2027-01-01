@@ -7,11 +7,10 @@ import (
 	"strings"
 )
 
-// 模型角色常量:标识本轮用 flash 还是 pro。仅用于入口路由、SwitchModel、以及 UI 的活动模型
-// 指示;不再用于工具可见性过滤(所有角色的工具表一致,保前缀缓存)。
+// Model slots available for manual selection.
 const (
-	RoleFlash = "flash" // 默认起手模型,便宜快
-	RolePro   = "pro"   // 升级后的强模型
+	RoleFlash = "flash"
+	RolePro   = "pro"
 )
 
 // Tool 工具定义
@@ -450,48 +449,11 @@ var Tools = []Tool{
 		ReadOnly: true, // 仅读取本地图片,不修改任何东西
 	},
 	{
-		Name: "SwitchModel",
-		Description: "把当前对话切到 pro 模型(更强但更贵)。单向升级,升完本轮剩余都用 pro;下一轮 user 输入重新走 keyword router 决定起手。\n\n" +
-			"**何时调用 SwitchModel(满足任一条件)**:\n" +
-			"1. 需要复杂推理 / 长链路因果分析\n" +
-			"2. 需要长链路规划(多步分解、跨阶段决策)\n" +
-			"3. 需要生成大型代码块(>100 行 / 跨多文件)\n" +
-			"4. 需要高精度代码修改(关键算法 / 性能敏感路径 / 并发同步)\n" +
-			"5. 需要分析大型项目结构\n" +
-			"6. 需要多文件重构(命名 / 抽象 / 跨包改动)\n" +
-			"7. 用户明确要求 \"深度思考\" / \"仔细分析\" / \"认真想想\"\n" +
-			"8. 当前模型连续 2+ 轮处理同一问题失败 / 反复试错\n" +
-			"9. 需要高质量创作(长文档 / 设计稿 / 详细方案)\n" +
-			"10. 上下文接近窗口限制(history 占比 > 70%),需要更大窗口模型\n\n" +
-			"**何时别调**:简单单步任务(读单文件、一行替换、直接答事实、跑 ls/grep)用 flash 足够,不要无脑升级。\n\n" +
-			"**若当前已经在 pro,不要调用本工具**(已是最强模型,调用纯属多余:axoncode 会 no-op 并返回提示,只是白白多一次往返)。" +
-			"另:若用户已用 /model flash 锁定 flash,本工具会被忽略,继续用 flash 即可。",
-		Parameters: ToolParam{
-			Type: "object",
-			Properties: map[string]PropDef{
-				"reason": {
-					Type:        "string",
-					Description: "简述切换理由(一句话),会显示给用户,让用户知道为何升级",
-				},
-			},
-			Required: []string{"reason"},
-		},
-		// Executor 为 nil:本工具在 agent/llm.go 工具循环里被拦截,不走默认 Executor。
-		// 拦截后直接修改 agent 内部 currentEntry/role,通过 ModelSwitchMsg 通知 UI。
-		Executor: nil,
-		ReadOnly: true,
-		// pro 调用时拦截层会 no-op。子 agent 不该用本工具,但不按角色隐藏(各角色工具表一致、保前缀缓存):
-		// 靠子 agent 系统提示词禁止 + Executor 为 nil 的纵深防护兜底(真调了也只返回失败,不生效)。见 subagent.go。
-	},
-	{
 		Name: "CreatePlan",
 		Description: "把任务拆解成多个步骤的 DAG 执行。\n\n" +
 			"**何时调用**:\n" +
 			"- 用户明确要求规划\n" +
 			"- 开发/重构/修复复杂业务时\n\n" +
-			"**每个节点 model 字段**:\n" +
-			"  • `flash` — 机械步骤:读文件 / grep / ls / git status / 统计行数\n" +
-			"  • `pro` — 思考步骤:分析 / 代码评审 / 根因排查 / 最终汇总\n\n" +
 			"**并发原则**: 默认不写 depends_on，只有某步骤确实必须等另一步完成才加。优先并发，而非串行。\n\n" +
 			"**执行 & 返回值**: 按 DAG 依赖关系并发执行所有节点,返回每个节点的执行汇总(每行一个节点 + 状态 + 简短结果)。拿到汇总后只需给用户写一段简洁的最终总结,不要再做实际工作(状态由 axoncode 自维护)。",
 		Parameters: ToolParam{
@@ -499,16 +461,15 @@ var Tools = []Tool{
 			Properties: map[string]PropDef{
 				"plans": {
 					Type:        "array",
-					Description: "顶层规划节点列表。每项含 id(plan1, plan2 ...)、title、model、可选 depends_on。",
+					Description: "顶层规划节点列表。每项含 id(plan1, plan2 ...)、title、可选 depends_on。",
 					Items: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"id":         map[string]any{"type": "string", "description": "plan1, plan2 ..."},
 							"title":      map[string]any{"type": "string", "description": "一句话说明这一步做什么"},
-							"model":      map[string]any{"type": "string", "enum": []string{"flash", "pro"}, "description": "执行该 plan 使用哪个模型"},
 							"depends_on": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "依赖的其他 plan id;无依赖留空(允许并发)"},
 						},
-						"required": []string{"id", "title", "model"},
+						"required": []string{"id", "title"},
 					},
 				},
 			},
@@ -516,10 +477,6 @@ var Tools = []Tool{
 		},
 		Executor: CreatePlan,
 		ReadOnly: true, // 仅做规划登记,不动文件
-		// 入口由 keyword router 路由,模型自行判断要不要拆 plan;
-		// flash 起手时也允许它把复杂任务拆成 DAG(其中可指定 pro 节点跑深度部分)。
-		// 子 agent 不该用本工具(防递归),但不按角色隐藏(各角色工具表一致、保前缀缓存):靠系统提示词禁止 +
-		// Executor 为 nil 兜底(同 Todo / SwitchModel)。见 subagent.go。
 	},
 	{
 		Name: "UpdatePlanStatus",
