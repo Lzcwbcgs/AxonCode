@@ -241,7 +241,7 @@ func TestStreamingAndQueuedLayout(t *testing.T) {
 	overflowLines := strings.Split(ansi.Strip(m.View().Content), "\n")
 	hasThumb := false
 	for y := 0; y < m.metrics().bodyH; y++ {
-		if strings.HasSuffix(overflowLines[y], "█") {
+		if !strings.HasSuffix(overflowLines[y], " ") {
 			hasThumb = true
 			break
 		}

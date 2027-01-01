@@ -384,27 +384,96 @@ func TestScrollbarSubcells(t *testing.T) {
 }
 
 func TestScrollbarContinuousRetarget(t *testing.T) {
+	for _, gap := range []time.Duration{100, 125, 160, 199} {
+		gap *= time.Millisecond
+		t.Run(gap.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := scrollSample(120, 40, 5000)
+				h := m.metrics().bodyH
+				m.startScrollbar(0, h)
+				m.dragScrollbar(1, h)
+				time.Sleep(gap)
+				m.advanceChatScroll(m.chatScroll.id)
+				m.dragScrollbar(2, h)
+				time.Sleep(gap)
+				before, speed := m.chatScroll.motion.sample(time.Now())
+				if speed <= 0 {
+					t.Fatal("慢拖时在下一次跨行前提前停住")
+				}
+				if cmd := m.dragScrollbar(3, h); cmd != nil {
+					t.Fatal("连续拖动不应重复安排定时器")
+				}
+				after, nextSpeed := m.chatScroll.motion.sample(time.Now())
+				if before != after || math.Abs(nextSpeed-speed) > 1e-6 {
+					t.Fatal("更新同向目标时位置或速度突变")
+				}
+				m.dragScrollbar(0, h)
+				reversed, v := m.chatScroll.motion.sample(time.Now())
+				if reversed != after || v != 0 {
+					t.Fatal("反向时应保留当前位置并清除原方向速度")
+				}
+				pos, v := m.chatScroll.motion.sample(time.Now().Add(scrollFrame))
+				if pos >= reversed || v >= 0 {
+					t.Fatal("反向后应向新目标移动")
+				}
+			})
+		})
+	}
+}
+
+func TestScrollbarRestartsAfterPause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := scrollSample(120, 40, 5000)
 		h := m.metrics().bodyH
 		m.startScrollbar(0, h)
 		m.dragScrollbar(1, h)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		m.advanceChatScroll(m.chatScroll.id)
 		m.dragScrollbar(2, h)
-		time.Sleep(100 * time.Millisecond)
-		before, speed := m.chatScroll.motion.sample(time.Now())
-		if speed <= 0 {
-			t.Fatal("慢拖时在下一次跨行前提前停住")
-		}
-		if cmd := m.dragScrollbar(3, h); cmd != nil {
-			t.Fatal("连续拖动不应重复安排定时器")
-		}
-		after, nextSpeed := m.chatScroll.motion.sample(time.Now())
-		if before != after || math.Abs(nextSpeed-speed) > 1e-6 {
-			t.Fatal("更新同向目标时位置或速度突变")
+		time.Sleep(fullTrackDuration)
+		m.advanceChatScroll(m.chatScroll.id)
+		if m.chatScroll.motion.active() {
+			t.Fatal("停顿后不应沿用上次跨行间隔")
 		}
 	})
+}
+
+func TestScrollbarPartialEdgeGrab(t *testing.T) {
+	m := scrollSample(120, 40, 5000)
+	h := m.metrics().bodyH
+	limit := m.scrollLimit()
+	half := int(math.Round(float64(limit) / float64(2*(h-1))))
+	for _, tc := range []struct{ start, grab, end, want int }{
+		{half, 1, h - 1, limit},
+		{limit - half, h - 2, 0, 0},
+	} {
+		m.resetChatInteraction()
+		m.chatViewport.SetYOffset(tc.start)
+		m.startScrollbar(tc.grab, h)
+		if m.chatViewport.YOffset() != tc.start {
+			t.Fatal("抓住局部覆盖格时发生跳动")
+		}
+		m.dragScrollbar(tc.end, h)
+		if m.chatScroll.motion.target != float64(tc.want) {
+			t.Fatalf("拖到轨道端点 %d 后未对齐正文端点", tc.end)
+		}
+	}
+}
+
+func TestScrollbarLastPartialCell(t *testing.T) {
+	for _, n := range []int{80, 5000} {
+		m := scrollSample(120, 40, n)
+		h := m.metrics().bodyH
+		track := m.chatTrack(h)
+		// 最后一个 1/8 格，滑块下缘恰好落在轨道末行。
+		m.chatScroll.motion = scrollMotion{duration: time.Second, position: float64(track.maxOffset) * (1 - 1/float64(8*track.travel))}
+		cells := m.scrollbarDividers(h)
+		top := lipgloss.NewStyle().Foreground(scrollThumbColor).Background(scrollTrackColor).Render("▁")
+		bottom := lipgloss.NewStyle().Foreground(scrollTrackColor).Background(scrollThumbColor).Render("▁")
+		if cells[h-track.thumb-1] != top || cells[h-1] != bottom {
+			t.Fatalf("滑块高度 %d 时末格未正确衔接", track.thumb)
+		}
+	}
 }
 
 func TestVisibleChatLinesMatchViewport(t *testing.T) {

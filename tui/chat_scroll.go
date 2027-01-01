@@ -79,6 +79,8 @@ func (m *model) scrollLimit() int {
 	return max(0, m.chatViewport.TotalLineCount()-m.chatViewport.Height())
 }
 
+// wheel 标识滚轮输入：首个事件已立即移动一行，无需提前采样。
+// 滑块拖动没有首行跳步，长距离拖动可在半帧时提前显示进度。
 func (m *model) animateScroll(target float64, duration time.Duration, wheel bool) tea.Cmd {
 	now := time.Now()
 	a := &m.chatScroll.motion
@@ -121,7 +123,14 @@ func (m *model) animateScroll(target float64, duration time.Duration, wheel bool
 	return m.scheduleChatScroll(scrollFrame)
 }
 
-const scrollFrame = time.Second / 60
+const (
+	scrollFrame = time.Second / 60
+	// 交互参数，按 60 Hz 约为 4 帧到 6 帧。这里只约束时长，不依赖实际帧数。
+	scrollDuration    = 65 * time.Millisecond
+	fullTrackDuration = 100 * time.Millisecond
+	// 跨行间隔达到两次全轨移动的时长，按停顿后重新起步处理。
+	dragPause = 2 * fullTrackDuration
+)
 
 func (m *model) stepChatScroll() tea.Cmd {
 	now := time.Now()
@@ -147,10 +156,10 @@ func (m *model) startScrollbar(y, height int) {
 	m.scrollbarStartY = y
 	m.scrollbarY = y
 	m.scrollbarMoved = time.Time{}
-	top := s.position(float64(m.scrollbarStart))
-	if y*8 >= top+s.thumb*8 || (y+1)*8 <= top {
+	topEighths := s.positionEighths(float64(m.scrollbarStart))
+	if y*8 >= topEighths+s.thumb*8 || (y+1)*8 <= topEighths {
 		// 轨道点击仍直接定位。滑块的两个局部覆盖格都可抓取。
-		m.scrollbarStart = int(math.Round(s.offset(float64(y) - float64(s.thumb-1)/2)))
+		m.scrollbarStart = int(math.Round(s.offsetForRow(float64(y) - float64(s.thumb-1)/2)))
 		m.chatViewport.SetYOffset(m.scrollbarStart)
 	}
 }
@@ -165,6 +174,8 @@ func (m *model) dragScrollbar(y, height int) tea.Cmd {
 	target := float64(m.scrollbarStart)
 	if dy != 0 && s.travel > 0 {
 		target += float64(dy) * float64(s.maxOffset) / float64(s.travel)
+		// 抓住上缘或下缘的局部格时，鼠标到达端点仍可能差不到一格的行程。
+		// 两端都显式对齐，不能只依赖下方的范围裁剪。
 		if y <= 0 {
 			target = 0
 		} else if y >= height-1 {
@@ -174,12 +185,13 @@ func (m *model) dragScrollbar(y, height int) tea.Cmd {
 	target = math.Round(min(max(0, target), float64(s.maxOffset)))
 	// 局部调整保持跟手，跨越整条轨道时留出更长的减速区间。
 	fraction := math.Abs(target-float64(m.chatViewport.YOffset())) / float64(max(1, s.maxOffset))
-	duration := 65*time.Millisecond + time.Duration(fraction*float64(35*time.Millisecond))
+	duration := scrollDuration + time.Duration(fraction*float64(fullTrackDuration-scrollDuration))
 	// 慢拖时终端只在跨过字符行时报告位置。让相邻过渡略有重叠，
 	// 保留上一段速度；长时间停顿后重新按首次移动处理。
 	now := time.Now()
-	if gap := now.Sub(m.scrollbarMoved); gap > 0 && gap < 200*time.Millisecond {
-		duration = max(duration, min(gap+gap/4, 125*time.Millisecond))
+	if gap := now.Sub(m.scrollbarMoved); gap > 0 && gap < dragPause {
+		// 按上一次间隔再留 25% 余量，等速慢拖时下次跨行仍有速度可继承。
+		duration = max(duration, gap+gap/4)
 	}
 	m.scrollbarMoved = now
 	return m.animateScroll(target, duration, false)
@@ -207,7 +219,7 @@ func (m *model) scrollChatWheel(msg tea.MouseWheelMsg) tea.Cmd {
 		}
 	}
 	target := max(0, min(from+delta, m.scrollLimit()))
-	return m.animateScroll(float64(target), 65*time.Millisecond, true)
+	return m.animateScroll(float64(target), scrollDuration, true)
 }
 
 // 终端通常不会报告负坐标，所以首末行就要能触发。越过底边时加速。

@@ -343,7 +343,7 @@ func (m *model) chatTrack(height int) scrollTrack {
 }
 
 // 滑块顶端以 1/8 字符行为单位，只有真实端点可占用首末位置。
-func (s scrollTrack) position(offset float64) int {
+func (s scrollTrack) positionEighths(offset float64) int {
 	if s.maxOffset == 0 || offset <= 0 {
 		return 0
 	}
@@ -353,12 +353,15 @@ func (s scrollTrack) position(offset float64) int {
 	return min(max(1, int(math.Round(offset*float64(s.travel*8)/float64(s.maxOffset)))), s.travel*8-1)
 }
 
-func (s scrollTrack) offset(pos float64) float64 {
+func (s scrollTrack) offsetForRow(pos float64) float64 {
 	if s.travel == 0 {
 		return 0
 	}
 	return min(max(pos, 0), float64(s.travel)) * float64(s.maxOffset) / float64(s.travel)
 }
+
+// 索引为滑块顶端在格内向下偏移的八分之一行数。
+var thumbEdgeGlyph = [8]string{"", "▇", "▆", "▅", "▄", "▃", "▂", "▁"}
 
 func (m *model) scrollbarDividers(height int) []string {
 	out := make([]string, height)
@@ -377,7 +380,7 @@ func (m *model) scrollbarDividers(height int) []string {
 	if a := m.chatScroll.motion; a.active() {
 		offset = a.position
 	}
-	pos := s.position(offset)
+	pos := s.positionEighths(offset)
 	row, part := pos/8, pos%8
 	full := scrollThumbStyle.Render("█")
 	for i := row; i < row+s.thumb; i++ {
@@ -385,10 +388,9 @@ func (m *model) scrollbarDividers(height int) []string {
 	}
 	if part != 0 {
 		// 上下缘共用轨道色与滑块色，下缘交换前景和背景，避免露出终端底色。
-		const blocks = " ▁▂▃▄▅▆▇"
-		glyph := string([]rune(blocks)[8-part])
+		glyph := thumbEdgeGlyph[part]
 		out[row] = scrollThumbStyle.Render(glyph)
-		out[row+s.thumb] = scrollThumbStyle.Foreground(scrollTrackColor).Background(scrollThumbColor).Render(glyph)
+		out[row+s.thumb] = scrollThumbBottomStyle.Render(glyph)
 	}
 	return out
 }
