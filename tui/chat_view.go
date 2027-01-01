@@ -327,79 +327,58 @@ func takePlainLine(s string, limit int) (string, string) {
 	return s, ""
 }
 
-// scrollbarDividers 生成 chat 区最右侧 1 列的轻量滚动条：
-//   - 内容未溢出时全为空白（零视觉干扰）
-//   - 内容溢出时用极细暗轨 │ 与中性滑块 ┃ 标示当前视口位置，支持鼠标拖拽定位
-func (m model) scrollbarDividers(height int) []string {
-	out := make([]string, height)
-	for i := range out {
-		out[i] = " "
-	}
-	if height <= 0 {
-		return out
-	}
-	total := m.chatViewport.TotalLineCount()
-	visible := m.chatViewport.Height()
-	if total <= visible || visible <= 0 {
-		return out
-	}
-	track := scrollTrackStyle.Render("│")
-	thumbStr := scrollThumbStyle.Render("┃")
-	for i := range out {
-		out[i] = track
-	}
-	thumb := height * visible / total
-	if thumb < 1 {
-		thumb = 1
-	}
-	if thumb > height {
-		thumb = height
-	}
-	maxOff := total - visible
-	yoff := m.chatViewport.YOffset()
-	if yoff < 0 {
-		yoff = 0
-	}
-	if yoff > maxOff {
-		yoff = maxOff
-	}
-	pos := 0
-	if maxOff > 0 {
-		pos = yoff * (height - thumb) / maxOff
-	}
-	if pos > height-thumb {
-		pos = height - thumb
-	}
-	for i := pos; i < pos+thumb && i < height; i++ {
-		out[i] = thumbStr
-	}
-	return out
+// 绘制和鼠标命中共用一套滑块尺寸与舍入规则。
+type scrollTrack struct {
+	thumb, travel, maxOffset int
 }
 
-// scrollChatToTrackRow 把滚动条轨道上的第 row 行映射成 chat 的滚动偏移并应用。
-func (m *model) scrollChatToTrackRow(row, trackH int) {
-	total := m.chatViewport.TotalLineCount()
-	visible := m.chatViewport.Height()
-	if total <= visible || visible <= 0 || trackH <= 0 {
-		return
+func (m *model) chatTrack(height int) scrollTrack {
+	total, visible := m.chatViewport.TotalLineCount(), m.chatViewport.Height()
+	if height < 2 || visible <= 0 || total <= visible {
+		return scrollTrack{}
 	}
-	thumb := trackH * visible / total
-	if thumb < 1 {
-		thumb = 1
+	thumb := max(1, height*visible/total)
+	return scrollTrack{thumb, height - thumb, total - visible}
+}
+
+func (s scrollTrack) position(offset int) int {
+	if s.maxOffset == 0 {
+		return 0
 	}
-	if thumb > trackH {
-		thumb = trackH
+	pos := (offset*s.travel + s.maxOffset/2) / s.maxOffset
+	// 长会话里不能提前把滑块显示在端点，否则鼠标已到顶却还有内容没滚到。
+	if s.travel > 1 && offset > 0 && offset < s.maxOffset {
+		return min(max(pos, 1), s.travel-1)
 	}
-	maxOff := total - visible
-	target := maxOff
-	if denom := trackH - thumb; denom > 0 {
-		target = (row - thumb/2) * maxOff / denom
+	return min(max(pos, 0), s.travel)
+}
+
+func (s scrollTrack) offset(pos int) int {
+	if s.travel == 0 {
+		return 0
 	}
-	if target < 0 {
-		target = 0
+	return (min(max(pos, 0), s.travel)*s.maxOffset + s.travel/2) / s.travel
+}
+
+func (m *model) scrollbarDividers(height int) []string {
+	out := make([]string, height)
+	s := m.chatTrack(height)
+	track, thumb := " ", " "
+	if s.thumb > 0 {
+		track = scrollTrackStyle.Render("│")
+		thumb = scrollThumbStyle.Render("┃")
 	}
-	if target > maxOff {
-		target = maxOff
+	offset := m.chatViewport.YOffset()
+	if m.scrollbarDragging {
+		// 滑块跟手，正文在相邻的终端行之间分帧过渡。
+		offset += m.chatScroll.remaining
 	}
-	m.chatViewport.SetYOffset(target)
+	pos := s.position(offset)
+	for i := range out {
+		out[i] = track
+		if i >= pos && i < pos+s.thumb {
+			out[i] = thumb
+		}
+	}
+	return out
 }

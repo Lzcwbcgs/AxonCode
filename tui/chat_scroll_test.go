@@ -204,3 +204,151 @@ func TestChatDragToEndWhileStreaming(t *testing.T) {
 		t.Fatal("拖选期间流式输出不应带走视口或扩展选区")
 	}
 }
+
+func BenchmarkChatScrollFrame(b *testing.B) {
+	for _, size := range [][2]int{{120, 40}, {200, 60}} {
+		b.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(b *testing.B) {
+			m := scrollSample(size[0], size[1], 5000)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				m.chatViewport.SetYOffset(i % 4900)
+				_ = m.View()
+			}
+		})
+	}
+}
+
+func TestScrollbarGripAndRelease(t *testing.T) {
+	for _, n := range []int{80, 5000} {
+		m := scrollSample(120, 40, n)
+		layout := m.metrics()
+		h, x := layout.bodyH, layout.chatW
+		start := n/3 + 1
+		m.chatViewport.SetYOffset(start)
+		// 从画面找出滑块首行，不依赖目标偏移的计算公式。
+		top := -1
+		for i, cell := range m.scrollbarDividers(h) {
+			if ansi.Strip(cell) == "┃" {
+				top = i
+				break
+			}
+		}
+		if top < 1 {
+			t.Fatalf("未找到滑块，历史行数 %d", n)
+		}
+		m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: top}))
+		m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x - 2, Y: top}))
+		if !m.scrollbarDragging || m.chatViewport.YOffset() != start {
+			t.Fatal("抓住滑块或横移时视口跳动")
+		}
+		move := tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top + 3}
+		next, cmd := m.Update(move)
+		m = next.(model)
+		if cmd == nil || m.chatViewport.YOffset() <= start || ansi.Strip(m.scrollbarDividers(h)[move.Y]) != "┃" {
+			t.Fatal("滑块应跟手且正文首帧立即移动")
+		}
+		first := m.chatViewport.YOffset()
+		for i := 0; cmd != nil && i < 2; i++ {
+			prev := m.chatViewport.YOffset()
+			next, cmd = m.Update(m.chatScroll.id)
+			m = next.(model)
+			if m.chatViewport.YOffset() <= prev {
+				t.Fatal("拖动中出现停帧或反向")
+			}
+		}
+		if cmd != nil || m.chatViewport.YOffset() <= first {
+			t.Fatal("拖动应在三帧内落位")
+		}
+		m = mustModel(m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: top}))
+		old := m.chatScroll.id
+		m = mustModel(m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: top}))
+		m = mustModel(m.Update(old))
+		if m.scrollbarDragging || m.chatViewport.YOffset() != start {
+			t.Fatal("拖回起点应恢复原始行，松手后不能继续移动")
+		}
+	}
+}
+
+func TestScrollbarFastDrag(t *testing.T) {
+	m := scrollSample(100, 30, 5000)
+	h, x := m.metrics().bodyH, m.metrics().chatW
+	m.chatViewport.SetYOffset(1)
+	if ansi.Strip(m.scrollbarDividers(h)[0]) == "┃" {
+		t.Fatal("仍有上一行时，滑块不能提前到顶")
+	}
+	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: 0}))
+	if !m.chatViewport.AtTop() {
+		t.Fatal("点击轨道起点应立即回到顶部")
+	}
+	drag := func(y int) tea.Cmd {
+		next, cmd := m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: x, Y: y})
+		m = next.(model)
+		return cmd
+	}
+	if drag(h-1) == nil {
+		t.Fatal("长距离拖动没有过渡帧")
+	}
+	first := m.chatViewport.YOffset()
+	if drag(h-2) != nil || drag(0) != nil || m.chatViewport.YOffset() != first {
+		t.Fatal("同一帧内应合并鼠标移动")
+	}
+	m = mustModel(m.Update(m.chatScroll.id))
+	if m.chatViewport.YOffset() >= first {
+		t.Fatal("反向拖动后仍在向下滚动")
+	}
+	// 松手前最后一个移动事件丢失时也必须到达底部。
+	m = mustModel(m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
+	if !m.chatViewport.AtBottom() {
+		t.Fatal("未按松手位置落到底部")
+	}
+	m = mustModel(m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: h - 1}))
+	drag(0)
+	stale := m.chatScroll.id
+	m = mustModel(m.Update(tea.WindowSizeMsg{Width: 90, Height: 36}))
+	before := m.chatViewport.YOffset()
+	m = mustModel(m.Update(stale))
+	if m.scrollbarDragging || m.chatViewport.YOffset() != before {
+		t.Fatal("窗口变化后仍有拖动残留")
+	}
+}
+
+func TestChatWheelBurst(t *testing.T) {
+	for _, delta := range []int{3, 6} {
+		m := scrollSample(100, 30, 500)
+		m.chatViewport.MouseWheelDelta = delta
+		for i := 0; i < 10; i++ {
+			m = mustModel(m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown, Y: 2}))
+		}
+		if m.chatViewport.YOffset() != 1 {
+			t.Fatal("首帧应只前进一行")
+		}
+		for i := 0; i < 4 && m.chatScroll.remaining != 0; i++ {
+			prev := m.chatViewport.YOffset()
+			m = mustModel(m.Update(m.chatScroll.id))
+			if d := m.chatViewport.YOffset() - prev; d < 1 || d > delta*4 {
+				t.Fatalf("连续滚轮位移过于集中 %d", d)
+			}
+		}
+		if m.chatViewport.YOffset() != delta*10 || m.chatScroll.remaining != 0 {
+			t.Fatal("连续滚动丢失位移或拖尾过长")
+		}
+	}
+}
+
+func TestVisibleChatLinesMatchViewport(t *testing.T) {
+	for _, width := range []int{40, 120} {
+		m := scrollSample(width, 24, 100)
+		m.chatContent.Open(kindTools, strings.Repeat("中文界面 👋 abcdefghijklmnopqrstuvwxyz\n", 30))
+		m.refreshViewport()
+		for _, offset := range []int{0, 10, m.chatViewport.TotalLineCount() - m.chatViewport.Height()} {
+			m.chatViewport.SetYOffset(offset)
+			layout := m.metrics()
+			want := padLinesToWidth(m.chatViewport.View(), layout.chatW)
+			got := strings.Join(m.visibleChatLines(layout), "\n")
+			if ansi.Strip(got) != ansi.Strip(want) {
+				t.Fatalf("可见行与 viewport 不一致 width=%d offset=%d", width, offset)
+			}
+		}
+	}
+}

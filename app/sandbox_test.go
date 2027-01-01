@@ -146,10 +146,17 @@ func TestSandboxEntrypoints(t *testing.T) {
 					prompt := "hello"
 					if mode == "cancel" {
 						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							// 读完请求体，让 HTTP 服务端能及时感知客户端断开。
+							if _, err := io.Copy(io.Discard, r.Body); err != nil {
+								t.Errorf("read request body: %v", err)
+								return
+							}
 							w.Header().Set("Content-Type", "text/event-stream")
 							fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"pending\"}}]}\n\n")
 							w.(http.Flusher).Flush()
-							<-ctx.Done()
+							// 等客户端真正取消请求。直接等父 ctx 会抢在取消传到 Runner 前
+							// 结束响应，让客户端误把正常 EOF 当成生成完成。
+							<-r.Context().Done()
 						}))
 						t.Cleanup(srv.Close)
 						cfg.Flash.BaseURL = srv.URL
@@ -176,8 +183,8 @@ func TestSandboxEntrypoints(t *testing.T) {
 						t.Fatalf("docker unavailable: %v", err)
 					}
 				case "cancel":
-					if !errors.Is(err, context.Canceled) {
-						t.Fatal(err)
+					if !checked || !errors.Is(err, context.Canceled) {
+						t.Fatalf("expected cancellation after first token: checked=%v err=%v", checked, err)
 					}
 				case "error":
 					if err == nil {
