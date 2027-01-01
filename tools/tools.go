@@ -202,7 +202,7 @@ var Tools = []Tool{
 			Required: []string{"path"},
 		},
 		Executor:       ReadFile,
-		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).ReadFile(args) },
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).readFile(ctx, args) },
 		ReadOnly:       true,
 	},
 	{
@@ -221,7 +221,7 @@ var Tools = []Tool{
 			Required: []string{"path", "content"},
 		},
 		Executor:       WriteFile,
-		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).WriteFile(args) },
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).writeFile(ctx, args) },
 		Operation:      Mutation,
 	},
 	{
@@ -250,7 +250,7 @@ var Tools = []Tool{
 			Required: []string{"path"},
 		},
 		Executor:       EditFile,
-		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).EditFile(args) },
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).editFile(ctx, args) },
 		Operation:      updateEffect,
 	},
 	{

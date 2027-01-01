@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -43,6 +44,10 @@ func EditFile(args map[string]any) ToolResult {
 }
 
 func (v *FileVersions) EditFile(args map[string]any) ToolResult {
+	return v.editFile(context.Background(), args)
+}
+
+func (v *FileVersions) editFile(ctx context.Context, args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
@@ -52,7 +57,7 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 		return ToolResult{Output: "错误: " + err.Error()}
 	}
 	if _, ok := args["edits"]; ok {
-		return v.batchUpdate(path, args, effect == Query)
+		return v.batchUpdate(ctx, path, args, effect == Query)
 	}
 	oldStr, _ := args["old_string"].(string)
 	newStr, ok := args["new_string"].(string)
@@ -101,7 +106,7 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	if out == string(data) {
 		return ToolResult{Output: "错误: 替换后内容未变，请重新 Read 并检查 new_string"}
 	}
-	if err := v.commit(path, target, version, out); err != nil {
+	if err := v.commit(ctx, path, target, version, out); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	editLineCache.Store(editLineKey(path, oldStr), match.Line)

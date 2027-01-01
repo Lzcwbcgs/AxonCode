@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"sync/atomic"
 )
@@ -53,6 +54,10 @@ func WriteFile(args map[string]any) ToolResult {
 }
 
 func (v *FileVersions) WriteFile(args map[string]any) ToolResult {
+	return v.writeFile(context.Background(), args)
+}
+
+func (v *FileVersions) writeFile(ctx context.Context, args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
@@ -72,7 +77,7 @@ func (v *FileVersions) WriteFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	if err := v.commit(path, target, version, content); err != nil {
+	if err := v.commit(ctx, path, target, version, content); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	return ToolResult{

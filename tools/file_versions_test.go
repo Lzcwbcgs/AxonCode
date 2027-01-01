@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -91,7 +92,7 @@ func TestFileVersionsCreationAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireConflict(t, v.WriteFile(args))
-	if err := v.commit(path, testTarget(t, path), fileVersion{}, "mine"); err == nil {
+	if err := v.commit(t.Context(), path, testTarget(t, path), fileVersion{}, "mine"); err == nil {
 		t.Fatal("exclusive creation overwrote a file")
 	}
 	checkBatchFile(t, path, "external")
@@ -249,8 +250,38 @@ func TestFileVersionsOverwriteUsesDigest(t *testing.T) {
 	if err := os.Chtimes(path, version.info.ModTime(), version.info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.commit(path, target, version, "bad"); !errors.Is(err, errFileConflict) {
+	if err := v.commit(t.Context(), path, target, version, "bad"); !errors.Is(err, errFileConflict) {
 		t.Fatal(err)
 	}
 	checkBatchFile(t, path, "xyz")
+}
+
+func TestCanceledFileToolsDoNotPublish(t *testing.T) {
+	path := batchFixture(t, "old")
+	created := filepath.Join(filepath.Dir(path), "new.txt")
+	var v FileVersions
+	ctx, cancel := context.WithCancel(WithFileVersions(t.Context(), &v))
+	cancel()
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"Read", map[string]any{"path": path}},
+		{"Update", map[string]any{"path": path, "edits": []any{batchPair("old", "new")}, "dry_run": true}},
+		{"Update", map[string]any{"path": path, "old_string": "old", "new_string": "new"}},
+		{"Update", map[string]any{"path": path, "edits": []any{batchPair("old", "new")}}},
+		{"Write", map[string]any{"path": created, "content": "new"}},
+	} {
+		got := Find(tc.name).ExecuteContext(ctx, tc.args)
+		if got.Success || !strings.Contains(got.Output, context.Canceled.Error()) {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	checkBatchFile(t, path, "old")
+	if _, err := os.Stat(created); !os.IsNotExist(err) {
+		t.Fatalf("unexpected create: %v", err)
+	}
+	if len(v.files) != 0 || len(v.aliases) != 0 {
+		t.Fatal("canceled operation changed the baseline")
+	}
 }

@@ -105,7 +105,7 @@ func TestWorkspaceChangeBeforeCommit(t *testing.T) {
 			} else {
 				SetSandboxWorkspace(t.TempDir())
 			}
-			err := new(FileVersions).commit(path, target, fileVersion{}, "bad")
+			err := new(FileVersions).commit(t.Context(), path, target, fileVersion{}, "bad")
 			if err == nil || errors.Is(err, errFileConflict) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected sandbox rejection containing %q, got %v", tc.want, err)
 			}

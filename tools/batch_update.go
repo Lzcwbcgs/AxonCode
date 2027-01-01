@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -30,7 +31,7 @@ type batchMatch struct {
 	old                 string
 }
 
-func (v *FileVersions) batchUpdate(path string, args map[string]any, preview bool) ToolResult {
+func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[string]any, preview bool) ToolResult {
 	for _, key := range []string{"old_string", "new_string", "replace_all"} {
 		if _, ok := args[key]; ok {
 			return ToolResult{Output: "错误: edits 不能与 " + key + " 混用"}
@@ -101,13 +102,15 @@ func (v *FileVersions) batchUpdate(path string, args map[string]any, preview boo
 	}
 	report.WriteString(diff.String())
 	if preview {
-		v.record(path, target.abs, version)
+		if err := v.record(ctx, path, target.abs, version); err != nil {
+			return ToolResult{Output: err.Error()}
+		}
 		return ToolResult{Success: true, Output: "预览（未写入）\n" + report.String()}
 	}
 	if crlf {
 		updated = applyEditsCRLF(string(data), edits)
 	}
-	if err := v.commit(path, target, version, updated); err != nil {
+	if err := v.commit(ctx, path, target, version, updated); err != nil {
 		return ToolResult{Output: fmt.Sprintf("整批写入失败，本批次未提交任何修改 (%s): %v", path, err)}
 	}
 
@@ -210,7 +213,7 @@ func LocateBatchEditLine(content, old string) int {
 
 // 先在同目录完整写入，提交前重新核对文件身份、权限和原始字节。
 // 外部进程仍可能在最后检查与 rename 之间改变路径、内容、权限或其他元数据。
-func (t fileTarget) replaceFile(original fileVersion, updated string) (os.FileInfo, error) {
+func (t fileTarget) replaceFile(ctx context.Context, original fileVersion, updated string) (os.FileInfo, error) {
 	info := original.info
 	if info.Mode().Perm()&0222 == 0 {
 		return nil, os.ErrPermission
@@ -278,6 +281,9 @@ func (t fileTarget) replaceFile(original fileVersion, updated string) (os.FileIn
 	}
 	closed = true
 	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return candidate, t.rename(name)

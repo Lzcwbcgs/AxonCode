@@ -61,18 +61,22 @@ func fingerprint(info os.FileInfo, data []byte) fileVersion {
 	return fileVersion{info, sha256.Sum256(data)}
 }
 
-func (v *FileVersions) record(path, target string, version fileVersion) {
+func (v *FileVersions) record(ctx context.Context, path, target string, version fileVersion) error {
 	abs, _ := filepath.Abs(path)
 	logical, physical := aliasKey(abs), versionKey(target)
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if v.files == nil {
 		v.files = make(map[string]fileVersion)
 		v.aliases = make(map[string]string)
 	}
 	v.files[physical] = version
 	v.aliases[logical] = physical
+	return nil
 }
 
 func sameFileVersion(a, b os.FileInfo) bool {
@@ -167,12 +171,17 @@ func PinFileReview(ctx context.Context, path string, overwrite bool) (context.Co
 		return ctx, err
 	}
 	review := &FileVersions{reviewOwner: v}
-	review.record(path, target.abs, version)
+	if err := review.record(ctx, path, target.abs, version); err != nil {
+		return ctx, err
+	}
 	return WithFileVersions(ctx, review), nil
 }
 
-func (v *FileVersions) commit(path string, target fileTarget, original fileVersion, updated string) error {
+func (v *FileVersions) commit(ctx context.Context, path string, target fileTarget, original fileVersion, updated string) error {
 	defer lockUpdate(target.abs)()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if target.root == nil && CurrentSandboxMode() != SandboxOff {
 		return errors.New("沙箱已启用隔离，拒绝写入")
 	}
@@ -188,7 +197,13 @@ func (v *FileVersions) commit(path string, target fileTarget, original fileVersi
 	}
 	var written os.FileInfo
 	if original.info == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := target.mkdirParents(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		f, err := target.open(os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
@@ -210,7 +225,7 @@ func (v *FileVersions) commit(path string, target fileTarget, original fileVersi
 			return closeErr
 		}
 	} else {
-		written, err = target.replaceFile(original, updated)
+		written, err = target.replaceFile(ctx, original, updated)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return conflict(path)
@@ -222,7 +237,8 @@ func (v *FileVersions) commit(path string, target fileTarget, original fileVersi
 	if v.reviewOwner != nil {
 		v = v.reviewOwner
 	}
-	v.record(path, target.abs, fingerprint(written, []byte(updated)))
+	// The write is already committed. Cancellation can only suppress the new baseline.
+	_ = v.record(ctx, path, target.abs, fingerprint(written, []byte(updated)))
 	CodeGraphInvalidate()
 	return nil
 }
