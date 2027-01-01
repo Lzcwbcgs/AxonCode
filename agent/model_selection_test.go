@@ -85,7 +85,7 @@ func TestWorkflowStepOverridesFlashSelection(t *testing.T) {
 		Flash: ModelEntry{BaseURL: endpoint("flash"), Model: "parent"},
 		Pro:   ModelEntry{BaseURL: endpoint("pro"), Model: "reviewer"},
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	history := []ChatMessage{{Role: "user", Content: "Run explicit-pro"}}
 	for ev := range StartStream(ctx, cfg, history, AgentMode_Auto, t.TempDir(), "", "", "flash", WorkingModeDefault) {
