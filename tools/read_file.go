@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,10 @@ func ReadFile(args map[string]any) ToolResult {
 }
 
 func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
+	return v.readFile(context.Background(), args)
+}
+
+func (v *FileVersions) readFile(ctx context.Context, args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
@@ -36,7 +41,7 @@ func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 	info, err := os.Stat(target)
 	if err != nil {
 		if os.IsNotExist(err) {
-			v.record(path, target, fileVersion{})
+			v.record(ctx, path, target, fileVersion{})
 		}
 		return ToolResult{Output: fmt.Sprintf("文件不存在: %v", err), Success: false}
 	}
@@ -58,7 +63,14 @@ func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err), Success: false}
 	}
 
-	v.record(path, target, fingerprint(info, data))
+	output := formatReadOutput(data, args)
+	if err := v.record(ctx, path, target, fingerprint(info, data)); err != nil {
+		return ToolResult{Output: err.Error()}
+	}
+	return ToolResult{Output: output, Success: true}
+}
+
+func formatReadOutput(data []byte, args map[string]any) string {
 	offset := toInt(args["offset"], 1)
 	limit := toInt(args["limit"], 2000)
 	if offset < 1 {
@@ -67,7 +79,7 @@ func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 
 	lines := strings.Split(string(data), "\n")
 	if offset > len(lines) {
-		return ToolResult{Output: "(空范围)", Success: true}
+		return "(空范围)"
 	}
 	end := offset - 1 + limit
 	if end > len(lines) {
@@ -81,7 +93,7 @@ func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 	if end < len(lines) {
 		fmt.Fprintf(&sb, "... (共 %d 行，已显示 %d-%d)\n", len(lines), offset, end)
 	}
-	return ToolResult{Output: sb.String(), Success: true}
+	return sb.String()
 }
 
 func toInt(v any, def int) int {

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -41,7 +42,7 @@ func previewEditFile(v *FileVersions, path, old string, all bool) (EditTarget, b
 	lf, _ := toLF(string(data))
 	match := resolveEditTarget(lf, old, all)
 	if v != nil && match.Line > 0 {
-		v.record(path, target.abs, fingerprint(info, data))
+		v.record(context.Background(), path, target.abs, fingerprint(info, data))
 	}
 	return match, true
 }

@@ -1739,8 +1739,8 @@ func (call *authorizedCall) run(lastFile *string, diagnose func(context.Context,
 	}
 	// 唯一收口:所有真正执行的工具(Read/Bash/Grep/WebFetch/MCP 等,主 agent / 子 agent / Explore 都走这里)
 	// 的返回值在进会话历史前统一限幅,防止单条超大结果撑爆上下文(issue #135)。
-	res := runExecutorGuarded(ctx, t, args)
 	preview, _ := args["dry_run"].(bool)
+	res := runExecutorGuarded(ctx, t, args)
 	if res.Success && (t.Name == "Write" || (t.Name == "Update" && !preview)) {
 		path, _ := args["path"].(string)
 		res.Output += diagnose(ctx, path)
@@ -1771,15 +1771,10 @@ var fsToolTimeout = map[string]time.Duration{
 	"OCR":       120 * time.Second,
 }
 
-// runExecutorGuarded 执行 executor;对本地文件类工具套看门狗超时,防止病态挂载点
-// 把整个工具循环无限卡死。超时后给 LLM 返回失败让它自纠,而不是干等。
-//
-// executor 签名固定为 map[string]any→ToolResult、拿不到 context,无法真正取消那个
-// 已陷在内核 read() 里的 goroutine;但 done 为带缓冲 channel,系统调用一旦最终返回
-// goroutine 就能写入并退出,不会泄漏(只有真正永不返回的病态 fd 会留一个孤儿 goroutine,
-// 这是无 context 取消能力下可接受的代价——关键是工具循环已经解开了)。
+// 取消或超时只保证停止等待。无法中断的系统调用仍可能完成，不能据此重试写入。
+// done 保留一个槽位，让迟到的执行器能发送结果并退出。
 func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any) tools.ToolResult {
-	run := func() tools.ToolResult {
+	run := func(ctx context.Context) tools.ToolResult {
 		if err := ctx.Err(); err != nil {
 			return tools.ToolResult{Output: err.Error()}
 		}
@@ -1793,22 +1788,30 @@ func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any)
 		d = 12 * time.Minute
 	}
 	if !guarded {
-		return run()
+		return run(ctx)
 	}
-	done := make(chan tools.ToolResult, 1)
-	ctx, cancel := context.WithCancel(ctx)
+	execCtx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	go func() { done <- run() }()
+	done := make(chan tools.ToolResult, 1)
+	go func() { done <- run(execCtx) }()
+	var res tools.ToolResult
 	select {
-	case res := <-done:
-		return res
-	case <-time.After(d):
+	case res = <-done:
+	case <-execCtx.Done():
+	}
+	// 完成和取消可能同时就绪。提交前优先检查上游取消，再区分本地超时。
+	execErr := execCtx.Err()
+	if err := ctx.Err(); err != nil {
+		return tools.ToolResult{Output: err.Error()}
+	}
+	if execErr != nil {
 		return tools.ToolResult{
 			Output: fmt.Sprintf("工具 %s 执行超时(%s)。目标可能位于卡死的挂载点"+
 				"(如 WSL /mnt/c 的 9p),或是非普通文件(管道/设备)。请换个路径或确认挂载可用。", t.Name, d),
 			Success: false,
 		}
 	}
+	return res
 }
 
 // rewriteToolCallArgsForHistory 生成"存入历史用"的 toolCalls 副本:只做 arguments 的
