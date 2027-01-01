@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"math"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -341,44 +342,53 @@ func (m *model) chatTrack(height int) scrollTrack {
 	return scrollTrack{thumb, height - thumb, total - visible}
 }
 
-func (s scrollTrack) position(offset int) int {
-	if s.maxOffset == 0 {
+// 滑块顶端以 1/8 字符行为单位，只有真实端点可占用首末位置。
+func (s scrollTrack) position(offset float64) int {
+	if s.maxOffset == 0 || offset <= 0 {
 		return 0
 	}
-	pos := (offset*s.travel + s.maxOffset/2) / s.maxOffset
-	// 长会话里不能提前把滑块显示在端点，否则鼠标已到顶却还有内容没滚到。
-	if s.travel > 1 && offset > 0 && offset < s.maxOffset {
-		return min(max(pos, 1), s.travel-1)
+	if offset >= float64(s.maxOffset) {
+		return s.travel * 8
 	}
-	return min(max(pos, 0), s.travel)
+	return min(max(1, int(math.Round(offset*float64(s.travel*8)/float64(s.maxOffset)))), s.travel*8-1)
 }
 
-func (s scrollTrack) offset(pos int) int {
+func (s scrollTrack) offset(pos float64) float64 {
 	if s.travel == 0 {
 		return 0
 	}
-	return (min(max(pos, 0), s.travel)*s.maxOffset + s.travel/2) / s.travel
+	return min(max(pos, 0), float64(s.travel)) * float64(s.maxOffset) / float64(s.travel)
 }
 
 func (m *model) scrollbarDividers(height int) []string {
 	out := make([]string, height)
 	s := m.chatTrack(height)
-	track, thumb := " ", " "
+	track := " "
 	if s.thumb > 0 {
 		track = scrollTrackStyle.Render("│")
-		thumb = scrollThumbStyle.Render("┃")
 	}
-	offset := m.chatViewport.YOffset()
-	if m.scrollbarDragging {
-		// 滑块跟手，正文在相邻的终端行之间分帧过渡。
-		offset += m.chatScroll.remaining
-	}
-	pos := s.position(offset)
 	for i := range out {
 		out[i] = track
-		if i >= pos && i < pos+s.thumb {
-			out[i] = thumb
-		}
+	}
+	if s.thumb == 0 {
+		return out
+	}
+	offset := float64(m.chatViewport.YOffset())
+	if a := m.chatScroll.motion; a.active() {
+		offset = a.position
+	}
+	pos := s.position(offset)
+	row, part := pos/8, pos%8
+	full := scrollThumbStyle.Render("█")
+	for i := row; i < row+s.thumb; i++ {
+		out[i] = full
+	}
+	if part != 0 {
+		// 下缘反色绘制互补的上半块，沿用终端默认背景，滑块总高度不变。
+		const blocks = " ▁▂▃▄▅▆▇"
+		glyph := string([]rune(blocks)[8-part])
+		out[row] = scrollThumbStyle.Render(glyph)
+		out[row+s.thumb] = scrollThumbStyle.Reverse(true).Render(glyph)
 	}
 	return out
 }

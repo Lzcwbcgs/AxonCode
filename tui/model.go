@@ -274,8 +274,10 @@ type model struct {
 
 	// scrollbarDragging 表示左键正按在 chat 滚动条上拖动:MouseMotion 时把光标 Y 映射成滚动偏移。
 	scrollbarDragging bool
-	scrollbarGrip     int // 按下位置相对滑块顶端的行数
-	scrollbarStart    int // 记录按下时的精确偏移，防止行坐标量化导致跳动
+	scrollbarStartY   int       // 按下时的鼠标行，拖动按相对行数计算
+	scrollbarStart    int       // 记录按下时的精确偏移，防止行坐标量化导致跳动
+	scrollbarMoved    time.Time // 上一次跨行移动的时间
+	scrollbarY        int
 
 	// copyHint 复制成功后的临时提示("✓ 已复制"),叠在鼠标松开的位置 (copyHintX/Y),
 	// 1.5s 后由 copyHintClearMsg 清空。空串 = 不显示。
@@ -967,10 +969,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// 松手按最终坐标落位，不能假设终端发出了最后一次移动事件。
 		if m.scrollbarDragging {
-			m.chatViewport.SetYOffset(m.scrollbarTarget(msg.Y, m.metrics().bodyH))
-			m.stopChatScroll()
+			cmd := m.dragScrollbar(msg.Y, m.metrics().bodyH)
 			m.scrollbarDragging = false
-			return m, nil
+			return m, cmd
 		}
 		// 输入框拖拽松手:若真的选了一段(inputSelecting),复制选中片段并弹"已复制"提示
 		// (与 chat 区一致)。纯单击(无选区)→ 什么都不做 = 点一下取消。
