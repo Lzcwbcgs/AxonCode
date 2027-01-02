@@ -58,11 +58,23 @@ func grepFileContext(ctx context.Context, args map[string]any) ToolResult {
 		if remaining <= 0 {
 			return errScanLimit
 		}
-		f, e := os.OpenFile(p, os.O_RDONLY|batchOpenFlags, 0)
+		openPath := p
+		if p == absRoot {
+			// O_NOFOLLOW still protects the final open of the resolved file.
+			resolved, e := filepath.EvalSymlinks(p)
+			if e != nil {
+				return e
+			}
+			openPath = resolved
+		}
+		f, e := os.OpenFile(openPath, os.O_RDONLY|batchOpenFlags, 0)
 		if e != nil {
 			return nil
 		}
 		defer f.Close()
+		if opened, e := f.Stat(); e != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			return nil
+		}
 		input := &io.LimitedReader{R: f, N: remaining}
 		sc := bufio.NewScanner(input)
 		sc.Buffer(buf, 1<<20)

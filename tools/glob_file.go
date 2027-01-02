@@ -64,7 +64,7 @@ func globFileContext(ctx context.Context, args map[string]any) ToolResult {
 	var sb strings.Builder
 	for _, m := range matches[:min(limit, len(matches))] {
 		fmt.Fprintln(&sb, m.path)
-		if sb.Len() >= maxScanOutput {
+		if sb.Len() > maxScanOutput {
 			break
 		}
 	}

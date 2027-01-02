@@ -17,6 +17,7 @@ const (
 	maxScanDepth   = 128
 )
 
+var errScanDepth = errors.New("已跳过超过最大扫描深度的子目录")
 var errScanLimit = errors.New("扫描达到资源上限，请缩小目录或搜索范围")
 
 // Bound the directory listing itself, not just the number of matches.
@@ -57,7 +58,8 @@ func scanFiles(ctx context.Context, root string, visit func(string, os.FileInfo)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := os.Lstat(root)
+	// Follow only the explicitly requested root. Never descend into child links.
+	info, err := os.Stat(root)
 	if err != nil {
 		return err
 	}
@@ -68,10 +70,12 @@ func scanFiles(ctx context.Context, root string, visit func(string, os.FileInfo)
 		return visit(root, info)
 	}
 	var budget scanBudget
+	skippedDeep := false
 	var scan func(string, int) error
 	scan = func(dir string, depth int) error {
 		if depth > maxScanDepth {
-			return errScanLimit
+			skippedDeep = true
+			return nil
 		}
 		entries, err := budget.readDir(ctx, dir)
 		if err != nil {
@@ -104,13 +108,23 @@ func scanFiles(ctx context.Context, root string, visit func(string, os.FileInfo)
 		}
 		return nil
 	}
-	return scan(root, 0)
+	if err := scan(root, 0); err != nil {
+		return err
+	}
+	if skippedDeep {
+		return errScanDepth
+	}
+	return nil
 }
 func scanResult(ctx context.Context, s *strings.Builder, err error) ToolResult {
 	if ctx.Err() != nil {
 		return ToolResult{Output: ctx.Err().Error()}
 	}
-	if err == errScanLimit || s.Len() >= maxScanOutput {
+	if err == errScanDepth {
+		s.WriteString("\n... " + err.Error())
+		err = nil
+	}
+	if err == errScanLimit || s.Len() > maxScanOutput {
 		text := s.String()
 		if len(text) > maxScanOutput {
 			text = strings.ToValidUTF8(text[:maxScanOutput], "")

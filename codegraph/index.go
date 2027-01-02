@@ -270,6 +270,12 @@ func (ix *Index) setStatusBuilt(degraded bool) {
 // 创建时即算定根目录的安全等级:危险根直接置为禁用,后续一切构建入口都会拒绝。
 func NewIndex(root string) *Index {
 	forbidden, isProject, reason := classifyRoot(root)
+	// WalkDir does not follow a symlink at its root. Match the physical paths
+	// used by writes, preserving safety checks on both spellings.
+	if physical, err := filepath.EvalSymlinks(root); !forbidden && err == nil && root != physical {
+		root = physical
+		forbidden, isProject, reason = classifyRoot(root)
+	}
 	ix := &Index{root: root, forbidden: forbidden, isProject: isProject, reason: reason}
 	if forbidden {
 		ix.setStatus(StatusDisabled)
@@ -340,6 +346,8 @@ func (ix *Index) Invalidate() { ix.invalidate("") }
 func (ix *Index) InvalidateFile(path string) {
 	rel, err := filepath.Rel(ix.root, path)
 	if err != nil || !filepath.IsLocal(rel) {
+		// Volume aliases (e.g. SUBST) may survive EvalSymlinks.
+		ix.Invalidate()
 		return
 	}
 	rel = filepath.ToSlash(rel)
