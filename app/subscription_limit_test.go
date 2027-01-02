@@ -112,3 +112,33 @@ func TestExecSlowPipe(t *testing.T) {
 		t.Fatal(err, out.Len())
 	}
 }
+
+func TestMailboxHistoryCostAcrossReplacements(t *testing.T) {
+	s := New(runner.Request{}, false, false)
+	defer s.Close()
+	sub := s.Subscribe()
+	defer sub.Close()
+	sub.Next()
+	turn := &runner.Turn{}
+	s.state.Turn = turn
+	defer func() { s.state.Turn = nil }()
+	history := []agent.ChatMessage{{Role: "system", Content: "prompt"}}
+	for i := range 12 {
+		history = append(history, agent.ChatMessage{Role: "tool", Content: strings.Repeat("a", i+1)})
+		count := 1
+		if i == 5 {
+			history = history[:2]
+			history[1].Content = "reclaimed"
+			count = 0
+		}
+		ev := runner.Event{Message: agent.HistoryUpdateMsg{History: history, Appended: count}}
+		s.accept(turn, ev)
+		if want := updateBytes(Update{Event: ev}); sub.bytes != want {
+			t.Fatalf("event %d cost %d want %d", i, sub.bytes, want)
+		}
+		sub.Next()
+		if sub.bytes != 0 {
+			t.Fatal("dequeue leaked budget")
+		}
+	}
+}

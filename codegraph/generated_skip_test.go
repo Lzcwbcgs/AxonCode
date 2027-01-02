@@ -73,7 +73,7 @@ func TestAssembleSkipsGeneratedAndMigrations(t *testing.T) {
 	mk("Migrations/mig.go", "package x\n\nfunc MigFunc() {}\n")           // Migrations 目录 → 跳过
 
 	ix := &Index{root: root}
-	g, _, err := ix.assemble(nil, false)
+	g, _, err := ix.assemble()
 	if err != nil {
 		t.Fatal(err)
 	}

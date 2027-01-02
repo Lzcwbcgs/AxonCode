@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"axoncode/agent"
 	"axoncode/session"
@@ -12,6 +13,8 @@ import (
 const historyFile = "history.gob"
 
 type turnStore struct {
+	latestUsage     *agent.UsageInfo
+	lastUsageSave   time.Time
 	session         *session.Manager
 	history         []agent.ChatMessage
 	userText        string
@@ -19,10 +22,11 @@ type turnStore struct {
 	reply           strings.Builder
 	err             error
 	summaryErr      error
+	version         *session.HistoryVersion
 }
 
 func newTurnStore(req Request) *turnStore {
-	s := &turnStore{history: slices.Clone(req.History), userText: req.UserText, prefixSignature: req.PrefixSignature}
+	s := &turnStore{version: req.historyVersion, history: slices.Clone(req.History), userText: req.UserText, prefixSignature: req.PrefixSignature}
 	if req.Session != nil {
 		s.session = req.Session.PinConversation()
 	}
@@ -40,7 +44,7 @@ func (s *turnStore) apply(event agent.Event) {
 		s.reply.Reset()
 	case agent.HistoryUpdateMsg:
 		s.history = ConversationMessages(msg.History)
-		s.saveHistory()
+		s.saveHistory(msg.Appended)
 	case agent.CompactedMsg:
 		if len(msg.History) > 0 {
 			s.history = ConversationMessages(msg.History)
@@ -48,20 +52,30 @@ func (s *turnStore) apply(event agent.Event) {
 		// A truncated history is only usable together with its summary.
 		s.summaryErr = s.session.SaveSummary(msg.Summary)
 		if s.summaryErr == nil {
-			s.saveHistory()
+			s.saveHistory(0)
 			s.session.ClearShadow()
 		}
 	case agent.PrefixSnapshotMsg:
 		s.session.SavePrefixSnapshot(s.prefixSignature, msg.Model, msg.SystemPrompt, msg.ToolSpecsJSON)
 	case agent.UsageMsg:
-		u := msg.Usage
-		s.session.SaveUsage(u.PromptTokens, u.CompletionTokens, u.PromptCacheHitTokens, u.PromptCacheMissTokens)
+		s.latestUsage = &msg.Usage
+		if time.Since(s.lastUsageSave) >= 5*time.Second {
+			s.flushUsage()
+		}
 	}
 }
 
-func (s *turnStore) saveHistory() {
+func (s *turnStore) flushUsage() {
+	if u := s.latestUsage; u != nil {
+		s.session.SaveUsage(u.PromptTokens, u.CompletionTokens, u.PromptCacheHitTokens, u.PromptCacheMissTokens)
+		s.latestUsage = nil
+		s.lastUsageSave = time.Now()
+	}
+}
+
+func (s *turnStore) saveHistory(appended int) {
 	if s.summaryErr == nil {
-		s.err = SaveHistory(s.session, s.history)
+		s.version, s.err = saveHistoryUpdate(s.session, s.history, s.version, appended)
 	}
 }
 
@@ -111,7 +125,18 @@ func LoadHistory(sess *session.Manager) ([]agent.ChatMessage, bool) {
 
 // SaveHistory keeps an independent prefix so edits to nested slices force a checkpoint.
 func SaveHistory(m *session.Manager, h []agent.ChatMessage) error {
-	return session.SaveHistory(m, h, func(msg agent.ChatMessage) agent.ChatMessage {
+	_, err := saveHistoryUpdate(m, h, nil, 0)
+	return err
+}
+
+func (req *Request) SaveSubmittedHistory() error {
+	var err error
+	req.historyVersion, err = saveHistoryUpdate(req.Session, req.History, nil, 0)
+	return err
+}
+
+func saveHistoryUpdate(m *session.Manager, h []agent.ChatMessage, base *session.HistoryVersion, appended int) (*session.HistoryVersion, error) {
+	return session.SaveHistoryUpdate(m, h, func(msg agent.ChatMessage) agent.ChatMessage {
 		msg.ImagePaths = slices.Clone(msg.ImagePaths)
 		msg.ToolCalls = slices.Clone(msg.ToolCalls)
 		msg.ContentParts = slices.Clone(msg.ContentParts)
@@ -122,5 +147,17 @@ func SaveHistory(m *session.Manager, h []agent.ChatMessage) error {
 			}
 		}
 		return msg
+	}, equalHistory, base, appended)
+}
+
+// Used at turn boundaries and for untrusted replacements, never per tool append.
+func equalHistory(a, b []agent.ChatMessage) bool {
+	return slices.EqualFunc(a, b, func(x, y agent.ChatMessage) bool {
+		return x.Role == y.Role && x.Content == y.Content && x.ReasoningContent == y.ReasoningContent &&
+			x.ToolCallID == y.ToolCallID && x.Name == y.Name && x.OCRImageHash == y.OCRImageHash && x.WorkingMode == y.WorkingMode &&
+			slices.Equal(x.ToolCalls, y.ToolCalls) && slices.Equal(x.ImagePaths, y.ImagePaths) &&
+			slices.EqualFunc(x.ContentParts, y.ContentParts, func(p, q agent.ContentPart) bool {
+				return p.Type == q.Type && p.Text == q.Text && (p.ImageURL == q.ImageURL || (p.ImageURL != nil && q.ImageURL != nil && *p.ImageURL == *q.ImageURL))
+			})
 	})
 }

@@ -225,7 +225,7 @@ func isAncestor(dir, target string) bool {
 //
 // 两段式:Graph() 同步出"快图"(语法层,瞬间可用,Go 调用边是近似版);随后异步在后台跑
 // go/types 精确解析(慢,~秒级,要类型检查依赖树),跑完原子换上"精确图"(Go 同名方法不再合并)。
-// 精确结果按 Go 文件签名缓存:只在 .go 真变了才重算,非 Go 编辑直接复用,避免反复付那份开销。
+// 精确结果按 Go 文件变动事件缓存:只在 .go 真变了才重算,非 Go 编辑直接复用,避免反复付那份开销。
 // 内存态、单进程;落盘增量索引留作后续优化。
 type Index struct {
 	root      string // Physical root used for traversal and delta parsing.
@@ -240,11 +240,14 @@ type Index struct {
 	g  *Graph
 	st atomic.Int32 // Status,无锁读供状态栏用
 
+	nextPrecise    time.Time
+	preciseTimer   *time.Timer
 	gPrecise       bool // 当前 ix.g 是否已是精确图
 	dirty          map[string]bool
 	revision       uint64
 	delta          []string // non-nil only in the parser subprocess
-	preciseRunning bool     // 后台精确解析是否在跑(避免并发重复)
+	precisePending bool
+	preciseRunning bool // 后台精确解析是否在跑(避免并发重复)
 
 	rebuildTimer *time.Timer // Invalidate 后的防抖重建定时器(连续编辑只在静默后重建一次)
 }
@@ -424,6 +427,11 @@ func (ix *Index) invalidate(rel string) {
 		ix.gPrecise = false
 	}
 	ix.revision++
+	ix.precisePending = false
+	if ix.preciseTimer != nil {
+		ix.preciseTimer.Stop()
+		ix.preciseTimer = nil
+	}
 	revision := ix.revision
 	ix.setStatus(StatusStale)
 	if ix.rebuildTimer != nil {
@@ -440,6 +448,11 @@ func (ix *Index) invalidate(rel string) {
 
 func (ix *Index) refreshLocked() (int, error) {
 	ix.revision++
+	ix.precisePending = false
+	if ix.preciseTimer != nil {
+		ix.preciseTimer.Stop()
+		ix.preciseTimer = nil
+	}
 	if ix.rebuildTimer != nil {
 		ix.rebuildTimer.Stop()
 		ix.rebuildTimer = nil
@@ -457,6 +470,9 @@ func (ix *Index) refreshLocked() (int, error) {
 		patch, degraded, err = buildViaSubprocess(ix.root, "delta", paths...)
 		if err == nil && !degraded {
 			g = mergeFiles(ix.g, patch, ix.dirty)
+			if g != nil && ix.gPrecise && ix.g.syntaxEdges != nil {
+				g = g.withGoEdges(ix.g.RawEdges[ix.g.typedStart:])
+			}
 		}
 	}
 	if err == nil && g == nil {
@@ -477,9 +493,16 @@ func (ix *Index) refreshLocked() (int, error) {
 func mergeFiles(old, patch *Graph, dirty map[string]bool) *Graph {
 	g := newGraph()
 	g.sizes = make(map[string]int64)
+	g.goSizes = make(map[string]int64)
+	g.goOverflow = old.goOverflow || patch.goOverflow
 	var bytes int64
 	for _, src := range []*Graph{old, patch} {
 		keep := func(path string) bool { return src == patch || !dirty[path] }
+		for path, n := range src.goSizes {
+			if keep(path) {
+				g.recordGoSize(path, n)
+			}
+		}
 		for path, n := range src.sizes {
 			if keep(path) {
 				g.sizes[path] = n
@@ -499,7 +522,11 @@ func mergeFiles(old, patch *Graph, dirty map[string]bool) *Graph {
 				g.addRef(r)
 			}
 		}
-		for _, e := range src.RawEdges {
+		edges := src.RawEdges
+		if src.syntaxEdges != nil {
+			edges = src.syntaxEdges
+		}
+		for _, e := range edges {
 			if keep(e.File) {
 				g.addEdge(e)
 			}
@@ -508,24 +535,82 @@ func mergeFiles(old, patch *Graph, dirty map[string]bool) *Graph {
 	return g
 }
 
-// Precise Go analysis runs only on demand. Never publish an obsolete build.
+// Share immutable symbol/reference maps and replace only edge indexes.
+func (g *Graph) withGoEdges(edges []Edge) *Graph {
+	out := newGraph()
+	out.sizes, out.goSizes, out.goOverflow = g.sizes, g.goSizes, g.goOverflow
+	out.Symbols, out.defByName = g.Symbols, g.defByName
+	out.RawRefs, out.refsByName = g.RawRefs, g.refsByName
+	out.goBytes = g.goBytes
+	out.syntaxEdges = g.RawEdges
+	if out.syntaxEdges == nil {
+		out.syntaxEdges = []Edge{}
+	}
+	for _, e := range g.RawEdges {
+		if e.Kind != EdgeCall || !strings.HasSuffix(e.File, ".go") {
+			out.addEdge(e)
+		}
+	}
+	out.typedStart = len(out.RawEdges)
+	for _, e := range edges {
+		out.addEdge(e)
+	}
+	return out
+}
+
+func (g *Graph) recordGoSize(path string, n int64) {
+	if len(g.goSizes) >= maxPreciseGoFiles {
+		g.goOverflow = true
+		return
+	}
+	g.goBytes += min(n, maxPreciseGoBytes+1)
+	g.goSizes[path] = n
+}
+
+func (g *Graph) canAnalyzeGo() bool {
+	return !g.goOverflow && len(g.goSizes) > 0 && len(g.goSizes) <= maxPreciseGoFiles && g.goBytes <= maxPreciseGoBytes
+}
+
+// Coalesce queries arriving during a burst of edits. No periodic background work.
+const minPreciseInterval = 10 * time.Second
+
 func (ix *Index) preciseLocked() {
-	if ix.gPrecise || ix.preciseRunning || ix.Status() != StatusReady {
+	if ix.gPrecise || ix.preciseTimer != nil || ix.Status() != StatusReady || !ix.g.canAnalyzeGo() {
+		return
+	}
+	revision := ix.revision
+	if delay := time.Until(ix.nextPrecise); delay > 0 {
+		ix.preciseTimer = time.AfterFunc(delay, func() {
+			ix.mu.Lock()
+			defer ix.mu.Unlock()
+			if revision == ix.revision {
+				ix.preciseTimer = nil
+				ix.preciseLocked()
+			}
+		})
+		return
+	}
+	if ix.preciseRunning {
+		ix.precisePending = true
 		return
 	}
 	ix.preciseRunning = true
-	revision := ix.revision
+	ix.nextPrecise = time.Now().Add(minPreciseInterval)
+	quick := ix.g
 	go func() {
+		patch, degraded, err := buildViaSubprocess(ix.root, "precise")
 		var result *Graph
-		if files, n := ix.goCorpusStats(); files > 0 && files <= maxPreciseGoFiles && n <= maxPreciseGoBytes {
-			if g, degraded, err := buildViaSubprocess(ix.root, "precise"); err == nil && !degraded {
-				result = g
-			}
+		if err == nil && !degraded {
+			result = quick.withGoEdges(patch.RawEdges)
 		}
 		ix.mu.Lock()
 		defer ix.mu.Unlock()
 		ix.preciseRunning = false
 		if revision != ix.revision {
+			if ix.precisePending {
+				ix.precisePending = false
+				ix.preciseLocked()
+			}
 			return
 		}
 		if result != nil {
@@ -535,11 +620,11 @@ func (ix *Index) preciseLocked() {
 	}()
 }
 
-// assemble 遍历 workspace 构图。usePrecise=true 时 Go 调用边用传入的精确边,否则用语法近似边。
+// assemble collects the syntax graph and Go budget in the same traversal.
 // 第二个返回值 degraded 表示构建因触及扫描预算(文件数/字节数/耗时)被提前截断,图谱可能不完整。
-func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, degraded bool, _ error) {
+func (ix *Index) assemble() (_ *Graph, degraded bool, _ error) {
 	g := newGraph()
-	var goApproxCalls []Edge // 语法近似的 Go 调用边(快图用)
+	g.goSizes = map[string]int64{}
 	var (
 		files    int
 		bytes    int64
@@ -572,11 +657,18 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
+		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
 		local, err := filepath.Rel(ix.root, path)
 		if err != nil {
+			return nil
+		}
+		rel := filepath.ToSlash(local)
+		if strings.HasSuffix(rel, ".go") {
+			g.recordGoSize(rel, info.Size())
+		}
+		if info.Size() > maxFileSize {
 			return nil
 		}
 		f, err := root.Open(local)
@@ -605,11 +697,6 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 		if len(src) >= generatedSkipMinBytes && isGeneratedSource(src) {
 			return nil
 		}
-		rel, relErr := filepath.Rel(ix.root, path)
-		if relErr != nil {
-			rel = path
-		}
-		rel = filepath.ToSlash(rel)
 		g.sizes[rel] = int64(len(src))
 		res, perr := p.Parse(rel, src)
 		if perr != nil {
@@ -622,13 +709,6 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 			g.addRef(r)
 		}
 		for _, e := range res.Edges {
-			if usePrecise && e.Kind == EdgeCall && strings.HasSuffix(e.File, ".go") {
-				continue // 精确模式下丢弃 Go 语法近似边,改用传入的精确边
-			}
-			if !usePrecise && e.Kind == EdgeCall && strings.HasSuffix(e.File, ".go") {
-				goApproxCalls = append(goApproxCalls, e)
-				continue
-			}
 			g.addEdge(e)
 		}
 		return nil
@@ -656,40 +736,5 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 	if err != nil {
 		return nil, degraded, err
 	}
-	if usePrecise {
-		for _, e := range preciseGoCalls {
-			g.addEdge(e)
-		}
-	} else {
-		for _, e := range goApproxCalls {
-			g.addEdge(e)
-		}
-	}
 	return g, degraded, nil
-}
-
-// goCorpusStats 统计 workspace 内(跳过 skipDirs/隐藏目录)的 .go 文件数与总字节,只 stat 不读。
-// 用于精确 pass 的体量门控(issue #115)。skip 规则与 assemble 一致,
-// 因此不数 vendor/依赖/.git,约等于「module 自身会被 ./... 精确解析的 Go 源码量」。
-func (ix *Index) goCorpusStats() (files int, bytes int64) {
-	_ = filepath.WalkDir(ix.root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if path != ix.root && shouldSkipDir(name) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(path, ".go") {
-			if info, e := d.Info(); e == nil {
-				files++
-				bytes += info.Size()
-			}
-		}
-		return nil
-	})
-	return files, bytes
 }

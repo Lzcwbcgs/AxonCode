@@ -1,6 +1,10 @@
 package app
 
-import "axoncode/agent"
+import (
+	"time"
+
+	"axoncode/agent"
+)
 
 // Task records the user's goal and the plan reported by agent/workflow events.
 // A completed turn does not imply external acceptance of its result.
@@ -18,7 +22,32 @@ type Task struct {
 	PlanKind string
 }
 
+// Coalesce bursts of progress under Service.mu. Start, completion and
+// shutdown write synchronously and invalidate any stale timer callback.
+func (s *Service) saveProgress() {
+	if s.cfg.Session == nil || s.state.Pending || s.progressTimer != nil {
+		return
+	}
+	if s.state.Turn == nil || s.closed {
+		s.saveTask()
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(250*time.Millisecond, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.progressTimer == timer {
+			s.saveTask()
+		}
+	})
+	s.progressTimer = timer
+}
+
 func (s *Service) saveTask() {
+	if s.progressTimer != nil {
+		s.progressTimer.Stop()
+		s.progressTimer = nil
+	}
 	if mgr := s.cfg.Session; mgr != nil && !s.state.Pending {
 		if err := mgr.SaveGob("task.gob", s.state.Task); err != nil {
 			s.notice(err.Error())

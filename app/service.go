@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"axoncode/agent"
 	"axoncode/runner"
@@ -50,18 +51,20 @@ type State struct {
 }
 
 type Update struct {
-	Retrying   bool
-	Flash, Pro string
-	Kind       string
-	Text       string
-	State      State
-	Input      Input
-	Event      runner.Event
-	Sessions   []session.ConvInfo
-	Queue      []string
+	mailboxSize int // Computed once for all subscribers, including dequeue.
+	Retrying    bool
+	Flash, Pro  string
+	Kind        string
+	Text        string
+	State       State
+	Input       Input
+	Event       runner.Event
+	Sessions    []session.ConvInfo
+	Queue       []string
 }
 
 type Service struct {
+	progressTimer         *time.Timer
 	children              map[uint64]context.CancelFunc
 	nextChild             uint64
 	current               Input
@@ -81,6 +84,7 @@ type Service struct {
 	workers               sync.WaitGroup
 	generation, shadowPct int
 	shadowing             bool
+	historyBytes          int
 }
 
 // New accepts an optional session. A nil session is suitable for one-shot exec.
@@ -121,6 +125,9 @@ func (s *Service) snapshot() State {
 func (s *Service) Active() Turn { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Turn }
 func (s *Service) Close() {
 	s.mu.Lock()
+	if s.progressTimer != nil {
+		s.saveTask()
+	}
 	s.closed = true
 	s.cancel()
 	if s.stopProbe != nil {
@@ -180,7 +187,7 @@ func (s *Service) start(ctx context.Context, in Input) error {
 	if req.Session != nil {
 		req.PrefixSignature = PrefixSignature(req.Workspace, req.SkillCatalog)
 		// Save the submitted question even if cancellation precedes the first token.
-		if err := runner.SaveHistory(req.Session, req.History); err != nil {
+		if err := req.SaveSubmittedHistory(); err != nil {
 			return err
 		}
 		if req.Session.ConvTitle() == "" {
@@ -203,6 +210,7 @@ func (s *Service) start(ctx context.Context, in Input) error {
 	}
 	st.Turn = t
 	st.History = cloneHistory(req.History)
+	s.historyBytes = historyCost(st.History)
 	s.current = in
 	s.turnCtx = parent
 	s.usedTool = false
@@ -213,7 +221,7 @@ func (s *Service) start(ctx context.Context, in Input) error {
 		st.Attempt = prev.Attempt + 1
 	}
 	s.saveTask()
-	s.emit(Update{Kind: "started", Input: in, State: s.snapshot()})
+	s.emit(Update{Kind: "started", Input: in, State: s.snapshot(), mailboxSize: s.historyBytes + len(in.Text)})
 	var outputs []*Subscription
 	for sub := range s.listeners {
 		if sub.space != nil {
@@ -257,12 +265,20 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 		}
 		s.setVision(m.Model+"@"+m.BaseURL, false)
 	case agent.HistoryUpdateMsg:
-		st.History = slices.Clone(runner.ConversationMessages(m.History))
+		history := runner.ConversationMessages(m.History)
+		if m.Appended > 0 && len(history)-m.Appended == len(st.History) {
+			s.historyBytes += historyCost(history[len(st.History):])
+		} else {
+			s.historyBytes = historyCost(history)
+		}
+		u.mailboxSize = s.historyBytes + historyCost(m.History[:len(m.History)-len(history)])
+		st.History = slices.Clone(history)
 	case agent.CompactedMsg:
 		st.Summary = m.Summary
 		s.lowerUsage(m.EstPromptTokens)
 		if len(m.History) > 0 {
 			st.History = slices.Clone(runner.ConversationMessages(m.History))
+			s.historyBytes = historyCost(st.History)
 		}
 		s.generation++
 		s.shadowPct = 0
@@ -274,15 +290,18 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 		st.Plan = slices.Clone(m.Plans)
 		st.PlanKind = m.Kind
 		st.Phases = slices.Clone(m.Phases)
-		s.saveTask()
+		s.saveProgress()
 	case agent.TaskStatusMsg:
 		for i, p := range st.Plan {
 			if p.ID == m.ID {
+				if p.Status == m.Status && (m.Summary == "" || p.Summary == m.Summary) {
+					continue
+				}
 				st.Plan[i].Status = m.Status
 				if m.Summary != "" {
 					st.Plan[i].Summary = m.Summary
 				}
-				s.saveTask()
+				s.saveProgress()
 			}
 		}
 	case agent.StreamDoneMsg:

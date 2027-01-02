@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Lzcwbcgs/AxonCode?label=release)](https://github.com/Lzcwbcgs/AxonCode/releases/latest)
-[![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.0%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
@@ -68,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/Lzcwbcgs/AxonCode/main/scripts/inst
 <summary>其他安装方式：从源码构建 / 手动下载 Release</summary>
 
 - 直接前往 [GitHub Releases](https://github.com/Lzcwbcgs/AxonCode/releases/latest) 下载对应系统的预编译包。
-- 或使用 Go 1.25.8+ 从源码构建：
+- 或使用 Go 1.26.0+ 从源码构建：
 
 ```bash
 git clone https://github.com/Lzcwbcgs/AxonCode.git

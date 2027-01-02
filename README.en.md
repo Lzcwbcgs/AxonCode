@@ -10,7 +10,7 @@ Terminal TUI · Browser Web UI · Scriptable `exec` · DeepSeek, Kimi, Qwen & an
 
 [![CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Lzcwbcgs/AxonCode?label=release)](https://github.com/Lzcwbcgs/AxonCode/releases/latest)
-[![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.0%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
@@ -68,7 +68,7 @@ Reopen your terminal and verify with `axoncode --version`. Upgrade anytime via `
 <summary>Alternative: Build from Source / Manual Download</summary>
 
 - Download archives directly from [GitHub Releases](https://github.com/Lzcwbcgs/AxonCode/releases/latest).
-- Or build from source with Go 1.25.8+:
+- Or build from source with Go 1.26.0+:
 
 ```bash
 git clone https://github.com/Lzcwbcgs/AxonCode.git

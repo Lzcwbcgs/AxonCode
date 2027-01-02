@@ -89,8 +89,14 @@ type ParseResult struct {
 
 // Graph 是整个 workspace 的符号图谱。查询方法都只读,构建完后并发读安全。
 type Graph struct {
-	sizes   map[string]int64
-	Symbols []Symbol
+	sizes map[string]int64
+	// Count even generated/oversized Go sources excluded from syntax parsing.
+	goSizes     map[string]int64
+	goOverflow  bool
+	goBytes     int64
+	syntaxEdges []Edge
+	typedStart  int
+	Symbols     []Symbol
 	// RawRefs / RawEdges 是原始引用 / 边列表(导出,供子进程建图后 gob 序列化回父进程;
 	// 父进程重放 add* 重建下方索引)。索引 map 未导出、gob 不传,靠重放还原。
 	RawRefs  []Ref

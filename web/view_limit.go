@@ -59,23 +59,12 @@ func (h *Hub) loadTail(messages []Message) {
 	h.snap.Messages = append([]Message(nil), messages[start:]...)
 }
 func (h *Hub) trimView(ev *Event) {
-	if ev.Kind == "tool_call" || ev.Kind == "tool_result" || ev.Kind == "user_message" {
-		h.messageBytes = 0
-		for i := range h.snap.Messages {
-			h.messageBytes += messageSize(&h.snap.Messages[i])
-		}
-		calls := h.snap.ToolCalls
-		used := 0
-		for i := len(calls) - 1; i >= 0; i-- {
-			c := &calls[i]
-			used += len(c.Args) + len(c.Output) + len(c.Name) + len(c.ID)
-			if used > viewBytes || len(calls)-i > viewCount {
-				ev.DropTools = i + 1
-				clear(calls[:i+1])
-				h.snap.ToolCalls = calls[i+1:]
-				break
-			}
-		}
+	for len(h.snap.ToolCalls) > viewCount || h.toolBytes > viewBytes {
+		c := &h.snap.ToolCalls[0]
+		h.toolBytes -= len(c.ID) + len(c.Name) + len(c.Args) + len(c.Output)
+		*c = ToolCallView{}
+		h.snap.ToolCalls = h.snap.ToolCalls[1:]
+		ev.DropTools++
 	}
 	for len(h.snap.Messages) > viewCount || h.messageBytes > viewBytes {
 		h.messageBytes -= messageSize(&h.snap.Messages[0])

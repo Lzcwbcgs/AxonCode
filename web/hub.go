@@ -96,6 +96,7 @@ type Hub struct {
 
 	stream        strings.Builder
 	messageBytes  int
+	toolBytes     int
 	openAssistant int // 当前正在流式的 assistant 消息下标;-1 表示没有
 	openThinking  int // 当前正在流式的 thinking 消息下标;-1 表示没有
 	toolSeq       int // 工具调用 ID 自增
@@ -238,9 +239,11 @@ func (h *Hub) apply(ev Event) Event {
 	case "user_message":
 		// 新回合开始:落一条 user 消息,清空上一轮的 plan / 工具列表,重置 assistant 气泡。
 		h.snap.Messages = append(h.snap.Messages, Message{Role: "user", Content: ev.Text})
+		h.messageBytes += len(ev.Text)
 		h.snap.Plan = []PlanNode{}
 		h.snap.Step = []PlanNode{}
 		h.snap.ToolCalls = []ToolCallView{}
+		h.toolBytes = 0
 		// 上下文用量(usage)不在开轮清空:本轮的 promptTokens 要等 API 应答回来才知道,
 		// 这中间保持上一轮的数值,由随后的 usage 事件整份覆盖 —— 否则流式期间面板会先空成 "—"
 		// 再跳出新值(用户可见的"缺失→出现"闪变)。plan/step/tool 是逐轮重来的,照常清空。
@@ -275,6 +278,9 @@ func (h *Hub) apply(ev Event) Event {
 		h.toolSeq++
 		id := strconv.Itoa(h.toolSeq)
 		ev.ID = id
+		n := len(id) + len(ev.Name) + len(ev.Args)
+		h.messageBytes += n
+		h.toolBytes += n
 		h.snap.ToolCalls = append(h.snap.ToolCalls, ToolCallView{
 			ID: id, Name: ev.Name, Args: ev.Args, Status: "running",
 		})
@@ -294,6 +300,7 @@ func (h *Hub) apply(ev Event) Event {
 				} else {
 					tc.Status = "failed"
 				}
+				h.toolBytes += len(ev.Output) - len(tc.Output)
 				tc.Output = ev.Output
 				ev.ID = tc.ID
 				break
@@ -308,6 +315,7 @@ func (h *Hub) apply(ev Event) Event {
 				} else {
 					m.Status = "failed"
 				}
+				h.messageBytes += len(ev.Output) - len(m.Output)
 				m.Output = ev.Output
 				break
 			}
@@ -438,6 +446,7 @@ func (h *Hub) apply(ev Event) Event {
 
 	case "history_replaced":
 		h.snap.ToolCalls = []ToolCallView{}
+		h.toolBytes = 0
 		h.resetStreamIndices()
 	case "session_loaded":
 		// 切换 / 新建会话:重置聊天与本轮派生状态,载入新会话的消息。
@@ -445,6 +454,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.Plan = []PlanNode{}
 		h.snap.Step = []PlanNode{}
 		h.snap.ToolCalls = []ToolCallView{}
+		h.toolBytes = 0
 		h.snap.Usage = nil
 		h.snap.ReviewPending = nil
 		h.snap.AskQuestions = nil

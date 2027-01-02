@@ -36,6 +36,10 @@ func updateBytes(u Update) int {
 	case agent.ToolCallStartMsg:
 		n += len(m.Args)
 	}
+	return n + historyCost(history)
+}
+func historyCost(history []agent.ChatMessage) int {
+	n := 0
 	for _, msg := range history {
 		n += 256 + len(msg.Content) + len(msg.ReasoningContent)
 		for _, tc := range msg.ToolCalls {
@@ -88,6 +92,9 @@ func (s *Service) subscribe(outputOnly bool) *Subscription {
 }
 
 func (s *Service) emit(u Update) {
+	if len(s.listeners) > 0 && u.mailboxSize == 0 {
+		u.mailboxSize = updateBytes(u)
+	}
 	for sub := range s.listeners {
 		sub.push(u)
 	}
@@ -127,7 +134,10 @@ func (sub *Subscription) push(u Update) {
 	sub.mu.Lock()
 	// Service.mu is held by the publisher. Restore current state and any
 	// pending prompt instead of replaying an arbitrarily old backlog.
-	size := updateBytes(u)
+	size := u.mailboxSize
+	if size == 0 {
+		size = updateBytes(u)
+	}
 	// CLI tokens already waited for capacity. Always allow the terminal
 	// event, even when the last token filled the queue.
 	if sub.space == nil && (len(sub.queue) >= mailboxLimit || (sub.bytes > 0 && sub.bytes+size > mailboxBytes)) {
@@ -150,10 +160,13 @@ func (sub *Subscription) push(u Update) {
 			sub.queue = append(sub.queue, *s.waiting)
 		}
 		sub.bytes = 0
-		for _, item := range sub.queue {
-			sub.bytes += updateBytes(item)
+		for i := range sub.queue {
+			item := &sub.queue[i]
+			item.mailboxSize = updateBytes(*item)
+			sub.bytes += item.mailboxSize
 		}
 	}
+	u.mailboxSize = size
 	sub.queue = append(sub.queue, u)
 	sub.bytes += size
 	sub.mu.Unlock()
@@ -168,7 +181,8 @@ func (sub *Subscription) Next() (Update, bool) {
 		sub.mu.Lock()
 		if len(sub.queue) > 0 {
 			u := sub.queue[0]
-			sub.bytes -= updateBytes(u)
+			sub.bytes -= u.mailboxSize
+			u.mailboxSize = 0
 			sub.queue[0] = Update{}
 			sub.queue = sub.queue[1:]
 			sub.mu.Unlock()

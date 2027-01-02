@@ -8,7 +8,7 @@ DeepSeek・OpenAI 互換 API 対応 · コードグラフとローカル OCR を
 
 [クイックスタート](#クイックスタート) · [使い方](#使い方) · [設定と拡張](#設定と拡張) · [開発](#開発) · [简体中文](README.md) · [English](README.en.md) · [한국어](README.ko.md)
 
-[![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+[![Go](https://img.shields.io/badge/Go-1.26.0%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 <img src="assets/demo.gif" alt="AxonCode ターミナルデモ" width="840" />
 
@@ -30,7 +30,7 @@ AxonCode はプロジェクトディレクトリで動作します。コード�
 
 ### 必要な環境
 
-- Windows、macOS、Linux。ソースからのビルドには [Go 1.25.8 以降](https://go.dev/dl/)が必要です。
+- Windows、macOS、Linux。ソースからのビルドには [Go 1.26.0 以降](https://go.dev/dl/)が必要です。
 - 対応モデルサービスと API キー。OCR は初回使用時にモデルをダウンロードします。
 - Windows で ONNX Runtime DLL の初期化に失敗する場合、アーキテクチャに合う [Microsoft Visual C++ ランタイム](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)を確認してください。
 

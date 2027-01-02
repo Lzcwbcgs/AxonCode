@@ -26,9 +26,10 @@ const maxFrameBytes = 16 << 20
 // after a restart, replacement, failed write or change to the saved prefix.
 type historyJournal struct {
 	sync.Mutex
-	file   os.FileInfo
-	prefix any
-	frames int
+	file    os.FileInfo
+	prefix  any
+	frames  int
+	version *HistoryVersion
 }
 
 // Lock a stable sidecar: checkpoint renames replace the history inode.
@@ -48,34 +49,46 @@ func lockHistory(path string) (*flock.Flock, error) {
 	return lock, nil
 }
 
+// HistoryVersion identifies one successfully saved prefix. Its identity,
+// length and backing file must all match before skipping comparison.
+type HistoryVersion struct{ count int }
+
 func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
+	_, err := SaveHistoryUpdate(m, h, clone, func(a, b []T) bool { return reflect.DeepEqual(a, b) }, nil, 0)
+	return err
+}
+
+// SaveHistoryUpdate accepts a suffix count only from an append-only producer.
+// A replacement, stale version or external writer requires revalidation.
+func SaveHistoryUpdate[T any](m *Manager, h []T, clone func(T) T, equal func([]T, []T) bool, base *HistoryVersion, appended int) (*HistoryVersion, error) {
 	j := m.journal
 	if j == nil {
-		return m.SaveGob(historyGob, h)
+		return nil, m.SaveGob(historyGob, h)
 	}
 	j.Lock()
 	defer j.Unlock()
 	path := filepath.Join(m.convDir, historyGob)
 	lock, err := lockHistory(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lock.Unlock()
 	prior, ok := j.prefix.([]T)
 	incremental := false
-	if ok && len(h) >= len(prior) && j.matches(path) && reflect.DeepEqual(prior, h[:len(prior)]) {
+	trusted := base != nil && base == j.version && appended > 0 && base.count == len(prior) && len(h)-len(prior) == appended
+	if ok && len(h) >= len(prior) && j.matches(path) && (trusted || equal(prior, h[:len(prior)])) {
 		if len(h) == len(prior) {
-			return nil
+			return j.version, nil
 		}
 		var err error
 		incremental, err = j.appendFrame(path, h[len(prior):])
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !incremental {
 		if err := saveGobFile(path, h); err != nil {
-			return err
+			return nil, err
 		}
 		prior = make([]T, 0, len(h))
 		j.frames = 0
@@ -84,6 +97,7 @@ func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 		prior = append(prior, clone(msg))
 	}
 	j.prefix = prior
+	j.version = &HistoryVersion{count: len(prior)}
 	// On Windows os.Stat may resolve file identity lazily by path. Pin
 	// the identity now, before another process can replace the checkpoint.
 	j.file = nil
@@ -91,7 +105,7 @@ func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 		j.file, _ = f.Stat()
 		f.Close()
 	}
-	return nil
+	return j.version, nil
 }
 
 func (j *historyJournal) matches(path string) bool {
