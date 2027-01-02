@@ -410,6 +410,17 @@ func (m *Manager) LoadSummary() string {
 // 文件头带 4 字节魔数 DXP1,用于版本校验。
 func (m *Manager) SaveGob(filename string, v any) error {
 	path := filepath.Join(m.convDir, filename)
+	if filename == historyGob {
+		lock, err := lockHistory(path)
+		if err != nil {
+			return err
+		}
+		defer lock.Unlock()
+	}
+	return saveGobFile(path, v)
+}
+
+func saveGobFile(path string, v any) error {
 	tmpPath := path + ".tmp"
 	f, err := os.Create(tmpPath)
 	if err != nil {
@@ -456,7 +467,17 @@ func (m *Manager) LoadGob(filename string, v any) error {
 	if err := gob.NewDecoder(r).Decode(v); err != nil || filename != historyGob {
 		return err
 	}
-	return replayHistory(r, v)
+	err = replayHistory(r, v)
+	if err == errJournalTail {
+		// A subsequent save must replace the damaged suffix, never append past it.
+		if j := m.journal; j != nil {
+			j.Lock()
+			j.file = nil
+			j.Unlock()
+		}
+		return nil
+	}
+	return err
 }
 
 // todayPath 当天文件路径。按本地时区命名,方便人类浏览。

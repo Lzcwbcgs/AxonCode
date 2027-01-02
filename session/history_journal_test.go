@@ -2,9 +2,11 @@ package session
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -45,4 +47,92 @@ func TestHistoryJournal(t *testing.T) {
 	h = h[:1]
 	save()
 	check(h)
+}
+
+func TestJournalCorruptTail(t *testing.T) {
+	m := &Manager{convDir: t.TempDir(), journal: new(historyJournal)}
+	path := filepath.Join(m.convDir, historyGob)
+	h := []string{"base", "valid", "damaged"}
+	for i := 1; i <= len(h); i++ {
+		if err := SaveHistory(m, h[:i], func(s string) string { return s }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(b[len(b)-6:])
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := m.LoadGob(historyGob, &got); err != nil || !slices.Equal(got, h[:2]) {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestJournalReplacedSameSize(t *testing.T) {
+	dir := t.TempDir()
+	a := &Manager{convDir: dir, journal: new(historyJournal)}
+	b := &Manager{convDir: dir, journal: new(historyJournal)}
+	clone := func(s string) string { return s }
+	if err := SaveHistory(a, []string{"a"}, clone); err != nil {
+		t.Fatal(err)
+	}
+	at := a.journal.file.ModTime()
+	if err := b.SaveGob(historyGob, []string{"b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, historyGob), at, at); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a", "new"}
+	if err := SaveHistory(a, want, clone); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := b.LoadGob(historyGob, &got); err != nil || !slices.Equal(got, want) {
+		t.Fatal(err, got)
+	}
+}
+
+func TestJournalProcesses(t *testing.T) {
+	if dir := os.Getenv("AXON_TEST_JOURNAL_DIR"); dir != "" {
+		m := &Manager{convDir: dir, journal: new(historyJournal)}
+		var h []string
+		for range 30 {
+			h = append(h, os.Getenv("AXON_TEST_WRITER"))
+			if err := SaveHistory(m, h, func(s string) string { return s }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for _, id := range []string{"a", "b"} {
+		wg.Go(func() {
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestJournalProcesses$")
+			cmd.Env = append(os.Environ(), "AXON_TEST_JOURNAL_DIR="+dir, "AXON_TEST_WRITER="+id)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%s: %s %v", id, out, err)
+			}
+		})
+	}
+	wg.Wait()
+	var got []string
+	m := &Manager{convDir: dir}
+	if err := m.LoadGob(historyGob, &got); err != nil || len(got) != 30 {
+		t.Fatal(err, got)
+	}
+	for _, s := range got {
+		if s != got[0] {
+			t.Fatal("mixed writers", got)
+		}
+	}
 }

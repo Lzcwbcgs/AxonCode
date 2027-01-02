@@ -3,15 +3,19 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
-	"fmt"
+	"errors"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+	"time"
+
+	"github.com/gofrs/flock"
 )
 
 const maxFrames = 128
@@ -27,6 +31,23 @@ type historyJournal struct {
 	frames int
 }
 
+// Lock a stable sidecar: checkpoint renames replace the history inode.
+// Hold through cursor publication so another instance cannot interleave a
+// checkpoint or a second append between prefix validation and the final stat.
+func lockHistory(path string) (*flock.Flock, error) {
+	lock := flock.New(path + ".lock")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ok, err := lock.TryLockContext(ctx, 10*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("history lock unavailable")
+	}
+	return lock, nil
+}
+
 func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 	j := m.journal
 	if j == nil {
@@ -35,6 +56,11 @@ func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 	j.Lock()
 	defer j.Unlock()
 	path := filepath.Join(m.convDir, historyGob)
+	lock, err := lockHistory(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
 	prior, ok := j.prefix.([]T)
 	incremental := false
 	if ok && len(h) >= len(prior) && j.matches(path) && reflect.DeepEqual(prior, h[:len(prior)]) {
@@ -48,7 +74,7 @@ func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 		}
 	}
 	if !incremental {
-		if err := m.SaveGob(historyGob, h); err != nil {
+		if err := saveGobFile(path, h); err != nil {
 			return err
 		}
 		prior = make([]T, 0, len(h))
@@ -58,7 +84,13 @@ func SaveHistory[T any](m *Manager, h []T, clone func(T) T) error {
 		prior = append(prior, clone(msg))
 	}
 	j.prefix = prior
-	j.file, _ = os.Stat(path)
+	// On Windows os.Stat may resolve file identity lazily by path. Pin
+	// the identity now, before another process can replace the checkpoint.
+	j.file = nil
+	if f, e := os.Open(path); e == nil {
+		j.file, _ = f.Stat()
+		f.Close()
+	}
 	return nil
 }
 
@@ -103,7 +135,10 @@ func (j *historyJournal) appendFrame(path string, delta any) (bool, error) {
 	return true, nil
 }
 
-// An interrupted last write leaves all preceding records usable.
+// Never apply a suffix after a broken frame. Keep the validated prefix,
+// but propagate actual filesystem errors rather than treating them as EOF.
+var errJournalTail = errors.New("incomplete history journal")
+
 func replayHistory(r *bufio.Reader, v any) error {
 	dst := reflect.ValueOf(v).Elem()
 	if dst.Kind() != reflect.Slice {
@@ -111,27 +146,29 @@ func replayHistory(r *bufio.Reader, v any) error {
 	}
 	for i := 0; ; i++ {
 		var header [8]byte
-		if _, err := io.ReadFull(r, header[:]); err == io.EOF || err == io.ErrUnexpectedEOF {
+		if _, err := io.ReadFull(r, header[:]); err == io.EOF {
 			return nil
+		} else if err == io.ErrUnexpectedEOF {
+			return errJournalTail
 		} else if err != nil {
 			return err
 		}
 		n := binary.LittleEndian.Uint32(header[:])
 		if i >= maxFrames || n > maxFrameBytes {
-			return fmt.Errorf("invalid history frame %d", i)
+			return errJournalTail
 		}
 		data := make([]byte, n)
 		if _, err := io.ReadFull(r, data); err == io.EOF || err == io.ErrUnexpectedEOF {
-			return nil
+			return errJournalTail
 		} else if err != nil {
 			return err
 		}
 		if binary.LittleEndian.Uint32(header[4:]) != crc32.ChecksumIEEE(data) {
-			return fmt.Errorf("history frame %d checksum mismatch", i)
+			return errJournalTail
 		}
 		delta := reflect.New(dst.Type())
 		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(delta.Interface()); err != nil {
-			return err
+			return errJournalTail
 		}
 		dst.Set(reflect.AppendSlice(dst, delta.Elem()))
 	}
