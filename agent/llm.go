@@ -122,6 +122,9 @@ type ModelSwitchMsg struct {
 // HistoryUpdateMsg 让 UI 用最新的 history 替换本地副本(包含 assistant tool_calls / tool 结果)
 type HistoryUpdateMsg struct {
 	History []ChatMessage
+	// Appended is the new suffix since the previous published history.
+	// Zero means the prefix may have changed (reclaim, workflow, replacement).
+	Appended int
 }
 
 // CompactedMsg 在「单个长 turn 内」自动压缩后发给 UI。
@@ -683,6 +686,15 @@ func StartStream(
 			}
 		}
 
+		published := len(convo)
+		publishHistory := func(appendOnly bool) {
+			msg := HistoryUpdateMsg{History: slices.Clone(convo)}
+			if appendOnly {
+				msg.Appended = len(convo) - published
+			}
+			published = len(convo)
+			ch <- msg
+		}
 		role, currentEntry := models.Selected(forceRole)
 		ch <- ModelSwitchMsg{Role: role, ModelID: currentEntry.Model}
 
@@ -751,7 +763,7 @@ func StartStream(
 						// 回收后 prompt 估算 = system+messages(curEst 已含,减去净回收量)+ tools schema。
 						estAfter := curEst - freed + toolSpecsTokens
 						ch <- ContextReclaimedMsg{Count: n, Tokens: freed, EstPromptTokens: estAfter}
-						ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
+						publishHistory(false)
 					}
 				}
 			}
@@ -789,6 +801,7 @@ func StartStream(
 						inLoopCompactOff = true
 					}
 					// 摘要 + 截断历史 + 新量级一条送达,原子生效(见 CompactedMsg 注释)。
+					published = len(convo)
 					ch <- CompactedMsg{Summary: summary, Turns: turns, History: slices.Clone(convo), EstPromptTokens: estAfter}
 				}
 			}
@@ -895,7 +908,7 @@ func StartStream(
 					convo = append(convo, ChatMessage{Role: "user", Content: nudge})
 					continue
 				}
-				ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
+				publishHistory(true)
 				ch <- StreamDoneMsg{}
 				return
 			}
@@ -1133,7 +1146,7 @@ func StartStream(
 			for _, p := range pendingImageInjects {
 				convo = append(convo, images.ocrMessage(p))
 			}
-			ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
+			publishHistory(true)
 
 			// 无进展断路器:本轮工具全失败则累加,任一成功则归零;连续卡死到上限就暂停。
 			if roundProgress {
