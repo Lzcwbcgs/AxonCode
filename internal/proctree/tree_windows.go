@@ -1,75 +1,49 @@
-//go:build windows
-
-package tools
+package proctree
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"strconv"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Windows 无进程组语义,启动时无需特殊设置。
-func setPgid(cmd *exec.Cmd) {}
-
-// killProc 用 taskkill /T 连子进程树一起杀。对"进程已退出"幂等(返回 nil)。
-func killProc(cmd *exec.Cmd) error {
-	if cmd.Process == nil {
-		return nil
-	}
-	pid := strconv.Itoa(cmd.Process.Pid)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", pid).Run(); err != nil {
-		// taskkill 不可用(或进程已没)时退而只杀主进程;进程已退出则视为已达成。
-		if kerr := cmd.Process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) {
-			return kerr
-		}
-	}
-	return nil
-}
-
 // Hold the job handle until the leader and inherited output pipes are gone.
 // Start suspended so even a short-lived shell cannot spawn outside the job.
-type commandTree struct{ job windows.Handle }
+type Tree struct{ job windows.Handle }
 
-func startCommandTree(cmd *exec.Cmd) (commandTree, error) {
+func Start(cmd *exec.Cmd) (Tree, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return commandTree{}, err
+		return Tree{}, err
 	}
-	tree := commandTree{job}
+	tree := Tree{job}
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
-		tree.close()
-		return commandTree{}, err
+		tree.Close()
+		return Tree{}, err
 	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	if err = cmd.Start(); err != nil {
-		tree.close()
-		return commandTree{}, err
+		tree.Close()
+		return Tree{}, err
 	}
 	if err = tree.attach(uint32(cmd.Process.Pid)); err != nil {
 		_ = cmd.Process.Kill()
-		tree.close()
+		tree.Close()
 		_ = cmd.Wait()
-		return commandTree{}, err
+		return Tree{}, err
 	}
 	return tree, nil
 }
 
-func (t commandTree) attach(pid uint32) error {
+func (t Tree) attach(pid uint32) error {
 	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
 		return err
@@ -124,5 +98,5 @@ func resumeCommand(pid uint32) error {
 	return fmt.Errorf("未找到进程 %d 的启动线程", pid)
 }
 
-func (t commandTree) kill() error { return windows.TerminateJobObject(t.job, 1) }
-func (t commandTree) close()      { windows.CloseHandle(t.job) }
+func (t Tree) Kill() error { return windows.TerminateJobObject(t.job, 1) }
+func (t Tree) Close()      { windows.CloseHandle(t.job) }

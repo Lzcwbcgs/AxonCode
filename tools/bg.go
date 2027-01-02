@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"axoncode/internal/proctree"
 )
 
 // 后台进程支持:RunCommand(run_in_background=true) 启动的常驻进程(dev server / watch / daemon)
@@ -70,7 +72,7 @@ type bgProc struct {
 	done            bool
 	exitErr         error
 	stopReason      string
-	tree            commandTree
+	tree            proctree.Tree
 	stopCancel      func() bool
 	timeout, expiry *time.Timer
 }
@@ -119,7 +121,7 @@ func (p *bgProc) reap() {
 	if p.timeout != nil {
 		p.timeout.Stop()
 	}
-	p.tree.close()
+	p.tree.Close()
 	p.exitErr, p.done = err, true
 	delete(activeCommands, p)
 	if id := p.id; bgProcs[id] == p {
@@ -149,7 +151,7 @@ func (p *bgProc) terminate(reason string) error {
 		}
 	default:
 	}
-	if err := p.tree.kill(); err != nil {
+	if err := p.tree.Kill(); err != nil {
 		return err
 	}
 	p.stopReason = reason

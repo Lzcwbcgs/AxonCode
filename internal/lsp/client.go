@@ -11,10 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"axoncode/internal/proctree"
 
 	"github.com/sourcegraph/jsonrpc2"
 )
@@ -58,6 +59,7 @@ type client struct {
 	pull            bool
 	uri             string
 	version         int
+	tree            proctree.Tree
 	killOnce        sync.Once
 	killTree        func(*exec.Cmd) error
 	opened          map[string]bool
@@ -80,11 +82,12 @@ func connect(cmd *exec.Cmd, root, workspace string, codec jsonrpc2.ObjectCodec) 
 		return nil, err
 	}
 	stream := jsonrpc2.NewBufferedStream(pipes{out, in}, codec)
-	if err = cmd.Start(); err != nil {
+	tree, err := proctree.Start(cmd)
+	if err != nil {
 		stream.Close()
 		return nil, err
 	}
-	c := &client{cmd: cmd, root: root, workspace: workspace}
+	c := &client{cmd: cmd, tree: tree, root: root, workspace: workspace}
 	handler := jsonrpc2.HandlerWithError(c.handle).SuppressErrClosed()
 	c.conn = jsonrpc2.NewConn(context.Background(), stream, handler, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	return c, nil
@@ -207,16 +210,22 @@ func (c *client) disconnected() bool {
 
 func (c *client) kill() {
 	c.killOnce.Do(func() {
-		// Windows batch launchers leave the actual server holding the pipes.
 		if c.killTree != nil {
 			_ = c.killTree(c.cmd)
-		} else if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(c.cmd.Path), "cmd.exe") {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(c.cmd.Process.Pid)).Run()
 		}
-		_ = c.cmd.Process.Kill()
+		if err := c.tree.Kill(); err != nil {
+			_ = c.cmd.Process.Kill()
+		}
 	})
+}
+
+// Keep the job alive across launcher exit, then disarm or join any late
+// timeout callback before releasing its handle.
+func (c *client) wait() error {
+	err := c.cmd.Wait()
+	c.killOnce.Do(func() {})
+	c.tree.Close()
+	return err
 }
 
 func (c *client) close() {
@@ -233,13 +242,10 @@ func (c *client) close() {
 		}
 	}
 	_ = c.conn.Close()
-	_ = c.cmd.Wait()
+	_ = c.wait()
 	if c.release != nil {
 		c.release()
 	}
-	// Close the kill gate as soon as Wait returns. A no-op wins against
-	// a delayed callback, or waits for a kill already in progress.
-	c.killOnce.Do(func() {})
 	timer.Stop()
 	if c.dataDir != "" {
 		removeTempDir(c.dataDir)

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"axoncode/internal/proctree"
 )
 
 // autoBackgroundBudget 是前台命令"还没退出就自动切后台"的预算时间。
@@ -45,7 +47,7 @@ func startCommand(ctx context.Context, cmd *exec.Cmd, explicit bool) (*bgProc, e
 	}
 	defer pw.Close()
 	cmd.Stdout, cmd.Stderr = pw, pw
-	tree, err := startCommandTree(cmd)
+	tree, err := proctree.Start(cmd)
 	if err != nil {
 		pr.Close()
 		return nil, err
