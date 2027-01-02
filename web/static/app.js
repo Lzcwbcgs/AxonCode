@@ -718,6 +718,7 @@ createApp({
 
     // 用整份快照重置状态(新连接 / 重连)
     applySnapshot(s) {
+      this.viewCount = s.viewCount;
       this.messages = s.messages || [];
       this.plan = s.plan || [];
       this.step = s.step || [];
@@ -948,7 +949,7 @@ createApp({
           break;
       }
       if (ev.dropTools) this.toolCalls.splice(0, ev.dropTools);
-      const drop = Math.max(ev.dropMessages || 0, this.messages.length - 2048);
+      const drop = Math.max(ev.dropMessages || 0, this.viewCount ? this.messages.length - this.viewCount : 0);
       if (drop > 0) {
         this.messages.splice(0, drop);
         this.openIdx = Math.max(-1, this.openIdx - drop);

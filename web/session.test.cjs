@@ -147,3 +147,16 @@ for (const reconnect of [false, true]) {
     ]);
   });
 }
+
+test('server view limit keeps stream cursor aligned after eviction', () => {
+  const app = { ...dashboard.data(), ...dashboard.methods, scrollDown() {} };
+  app.applySnapshot({ viewCount: 2 });
+  app.applyEvent({ kind: 'user_message', text: 'old' });
+  app.applyEvent({ kind: 'user_message', text: 'new' });
+  app.applyEvent({ kind: 'token', text: 'a', dropMessages: 1 });
+  app.applyEvent({ kind: 'token', text: 'b' });
+  assert.equal(app.messages.length, 2);
+  assert.equal(app.messages[1].content, 'ab');
+  app.applyEvent({ kind: 'error', text: 'local error' });
+  assert.equal(app.messages.length, 2);
+});

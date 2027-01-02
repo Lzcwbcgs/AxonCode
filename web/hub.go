@@ -52,6 +52,7 @@ type SessionInfo struct {
 
 // Snapshot 是 web dashboard 的完整状态快照,新连接的浏览器先收到它,再收实时增量。
 type Snapshot struct {
+	ViewCount     int                 `json:"viewCount"`
 	Messages      []Message           `json:"messages"`
 	Plan          []PlanNode          `json:"plan"` // 计划(Todo)
 	Step          []PlanNode          `json:"step"` // 步骤(CreatePlan DAG)
@@ -105,6 +106,7 @@ func NewHub(flashModel, proModel, workspace, lang string) *Hub {
 	return &Hub{
 		clients: make(map[chan Event]struct{}),
 		snap: Snapshot{
+			ViewCount: viewCount,
 			Messages:  []Message{},
 			Plan:      []PlanNode{},
 			Step:      []PlanNode{},
@@ -201,7 +203,7 @@ func (h *Hub) copySnapshotLocked() Snapshot {
 	s.Messages = append([]Message(nil), h.snap.Messages...)
 	s.Plan = append([]PlanNode(nil), h.snap.Plan...)
 	s.Step = append([]PlanNode(nil), h.snap.Step...)
-	s.ToolCalls = append([]ToolCallView(nil), h.snap.ToolCalls...)
+	s.ToolCalls = append([]ToolCallView{}, h.snap.ToolCalls...)
 	s.Sessions = append([]SessionInfo(nil), h.snap.Sessions...)
 	if h.snap.Usage != nil {
 		u := *h.snap.Usage
@@ -435,8 +437,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.Sessions = append([]SessionInfo(nil), ev.Sessions...)
 
 	case "history_replaced":
-		h.snap.Messages = ev.Messages
-		h.snap.ToolCalls = nil
+		h.snap.ToolCalls = []ToolCallView{}
 		h.resetStreamIndices()
 	case "session_loaded":
 		// 切换 / 新建会话:重置聊天与本轮派生状态,载入新会话的消息。
