@@ -35,11 +35,13 @@ var (
 
 // buildEnvelope 是子进程 gob 回传父进程的产物(只传原始数据,索引在父进程重放重建)。
 type buildEnvelope struct {
-	Sizes    map[string]int64
-	Symbols  []Symbol
-	Refs     []Ref
-	Edges    []Edge
-	Degraded bool
+	GoSizes    map[string]int64
+	GoOverflow bool
+	Sizes      map[string]int64
+	Symbols    []Symbol
+	Refs       []Ref
+	Edges      []Edge
+	Degraded   bool
 }
 
 // BuildAndEncode 是子进程入口(axoncode __codegraph-build <root> <mode>):在本进程建图,
@@ -53,25 +55,12 @@ func BuildAndEncode(root, mode string, w io.Writer) error {
 			return err
 		}
 	}
-	var (
-		g        *Graph
-		degraded bool
-		err      error
-	)
-	if mode == "precise" {
-		if edges, ok := goPreciseCallEdges(root); ok {
-			g, degraded, err = ix.assemble(edges, true)
-		} else {
-			g, degraded, err = ix.assemble(nil, false) // 精确失败 → 退回快图
-		}
-	} else {
-		g, degraded, err = ix.assemble(nil, false)
-	}
+	g, degraded, err := ix.build(mode)
 	if err != nil {
 		return err
 	}
 	return gob.NewEncoder(w).Encode(buildEnvelope{
-		Sizes: g.sizes, Symbols: g.Symbols, Refs: g.RawRefs, Edges: g.RawEdges, Degraded: degraded,
+		GoSizes: g.goSizes, GoOverflow: g.goOverflow, Sizes: g.sizes, Symbols: g.Symbols, Refs: g.RawRefs, Edges: g.RawEdges, Degraded: degraded,
 	})
 }
 
@@ -125,20 +114,29 @@ func buildViaSubprocess(root, mode string, paths ...string) (*Graph, bool, error
 	if err := gob.NewDecoder(&out).Decode(&env); err != nil {
 		return nil, true, fmt.Errorf("codegraph 子进程结果解码失败: %w", err)
 	}
+	if mode == "precise" {
+		return &Graph{RawEdges: env.Edges}, env.Degraded, nil
+	}
 	g := rebuildFromRaw(env.Symbols, env.Refs, env.Edges)
 	g.sizes = env.Sizes
+	g.goSizes, g.goOverflow = env.GoSizes, env.GoOverflow
+	for _, n := range g.goSizes {
+		g.goBytes += min(n, maxPreciseGoBytes+1)
+	}
 	return g, env.Degraded, nil
 }
 
 // inProcessBuild 进程内构建(仅在子进程**无法启动**时回退用)。
 func inProcessBuild(root, mode string, paths ...string) (*Graph, bool, error) {
 	ix := &Index{root: root, delta: paths}
+	return ix.build(mode)
+}
+func (ix *Index) build(mode string) (*Graph, bool, error) {
 	if mode == "precise" {
-		if edges, ok := goPreciseCallEdges(root); ok {
-			return ix.assemble(edges, true)
-		}
+		edges, ok := goPreciseCallEdges(ix.root)
+		return &Graph{RawEdges: edges}, !ok, nil
 	}
-	return ix.assemble(nil, false)
+	return ix.assemble()
 }
 
 // rebuildFromRaw 从子进程传回的原始 Symbols/Refs/Edges 重放 add*,重建带索引的 Graph。

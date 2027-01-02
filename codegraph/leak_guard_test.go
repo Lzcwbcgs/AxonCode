@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// issue #115:goCorpusStats 只统计会被精确解析的模块 Go 源码,跳过 .git/vendor 等,
+// issue #115:索引遍历 只统计会被精确解析的模块 Go 源码,跳过 .git/vendor 等,
 // 作为精确 pass 体量门控的输入。
 func TestGoCorpusStats_SkipsHeavyDirs(t *testing.T) {
 	root := t.TempDir()
@@ -27,7 +27,15 @@ func TestGoCorpusStats_SkipsHeavyDirs(t *testing.T) {
 	mk("readme.md", "hi")                  // 非 .go 不计
 
 	ix := &Index{root: root}
-	files, bytes := ix.goCorpusStats()
+	g, _, err := ix.assemble()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := len(g.goSizes)
+	var bytes int64
+	for _, n := range g.goSizes {
+		bytes += n
+	}
 	if files != 2 {
 		t.Fatalf("应只数 2 个模块内 .go(跳过 .git/vendor/node_modules),got %d", files)
 	}

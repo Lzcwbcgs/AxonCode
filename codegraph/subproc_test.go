@@ -21,7 +21,7 @@ func TestGraphGobRoundTrip(t *testing.T) {
 	mk("a.go", "package demo\n\nfunc Alpha() { Beta() }\nfunc Beta() {}\n")
 
 	ix := &Index{root: root}
-	g, _, err := ix.assemble(nil, false)
+	g, _, err := ix.assemble()
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
 	}
