@@ -61,7 +61,7 @@ func (s *turnStore) apply(event agent.Event) {
 
 func (s *turnStore) saveHistory() {
 	if s.summaryErr == nil {
-		s.err = s.session.SaveGob(historyFile, s.history)
+		s.err = SaveHistory(s.session, s.history)
 	}
 }
 
@@ -107,4 +107,20 @@ func LoadHistory(sess *session.Manager) ([]agent.ChatMessage, bool) {
 		history = append(history, agent.ChatMessage{Role: entry.Role, Content: entry.Content})
 	}
 	return history, true
+}
+
+// SaveHistory keeps an independent prefix so edits to nested slices force a checkpoint.
+func SaveHistory(m *session.Manager, h []agent.ChatMessage) error {
+	return session.SaveHistory(m, h, func(msg agent.ChatMessage) agent.ChatMessage {
+		msg.ImagePaths = slices.Clone(msg.ImagePaths)
+		msg.ToolCalls = slices.Clone(msg.ToolCalls)
+		msg.ContentParts = slices.Clone(msg.ContentParts)
+		for i, p := range msg.ContentParts {
+			if p.ImageURL != nil {
+				img := *p.ImageURL
+				msg.ContentParts[i].ImageURL = &img
+			}
+		}
+		return msg
+	})
 }

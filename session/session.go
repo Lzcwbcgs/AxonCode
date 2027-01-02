@@ -54,6 +54,7 @@ type Manager struct {
 	// last_tools)都在这里读写。默认对话 = rootDir 本身(零迁移,老数据原地不动);
 	// /new 出来的新对话 = rootDir/conversations/{id}。jsonl 与 meta.json 始终在 rootDir(workspace 级)。
 	convDir string
+	journal *historyJournal
 }
 
 // PinConversation captures the current storage target before handing it to a worker.
@@ -163,7 +164,7 @@ func New(workspace string) (*Manager, error) {
 		return nil, fmt.Errorf("mkdir session: %w", err)
 	}
 
-	m := &Manager{workspace: abs, sessionID: sid, rootDir: root}
+	m := &Manager{journal: new(historyJournal), workspace: abs, sessionID: sid, rootDir: root}
 	_, m.convDir = m.currentConversation()
 	m.touchMeta()
 	return m, nil
@@ -451,7 +452,11 @@ func (m *Manager) LoadGob(filename string, v any) error {
 	if string(magic) != gobMagic {
 		return fmt.Errorf("invalid history magic: %x", magic)
 	}
-	return gob.NewDecoder(f).Decode(v)
+	r := bufio.NewReader(f)
+	if err := gob.NewDecoder(r).Decode(v); err != nil || filename != historyGob {
+		return err
+	}
+	return replayHistory(r, v)
 }
 
 // todayPath 当天文件路径。按本地时区命名,方便人类浏览。
