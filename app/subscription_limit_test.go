@@ -22,3 +22,16 @@ func TestMailboxLimitRestoresPending(t *testing.T) {
 		t.Fatal("lost pending approval")
 	}
 }
+
+func TestOutputSubscriptionFiltersHistory(t *testing.T) {
+	s := &Service{listeners: map[*Subscription]struct{}{}}
+	sub := s.subscribe(true)
+	defer sub.Close()
+	for range mailboxLimit + 1 {
+		sub.push(Update{Kind: "event", Event: runner.Event{Message: agent.HistoryUpdateMsg{}}})
+	}
+	sub.push(Update{Kind: "event", Event: runner.Event{Message: agent.TokenMsg("ok")}})
+	if len(sub.queue) != 1 || sub.queue[0].Event.Message != agent.TokenMsg("ok") {
+		t.Fatal("lost CLI output")
+	}
+}
