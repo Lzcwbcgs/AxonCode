@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,34 +25,46 @@ var autoBackgroundBudget = 15 * time.Second
 // 而不是干等。设成 var 便于测试调小。
 var readerDrainGrace = 200 * time.Millisecond
 
-// startWithPipe 启动 cmd,stdout/stderr 接到一个真实管道(*os.File),父进程随即关掉写端,
-// 起 goroutine 把管道内容拷进 buf;管道读到 EOF(所有写端都关)时关闭返回的 readerDone。
-//
-// 关键:用 *os.File 而不是把 buf(io.Writer)直接挂到 cmd.Stdout —— 后者会让 Go 内部起一条
-// io.Copy goroutine,而 cmd.Wait() 必须等这条 goroutine 读到 EOF 才返回。一旦命令用 `&` 把
-// 长命子进程丢到后台,子进程继承并占着写端,EOF 永不到 → Wait() 永不返回(issue #20 卡死根因)。
-// 改用 *os.File 后,Go 直接把 fd 交给子进程、不起内部 goroutine,cmd.Wait() 只等"进程退出",
-// 不再被孤儿子进程占着的管道拖住。
-func startWithPipe(cmd *exec.Cmd, buf *lockedBuffer) (readerDone chan struct{}, err error) {
+// Start and register as one operation so shutdown cannot miss a new tree.
+// Use a real pipe: Wait must report leader exit even if children hold stdout.
+func startCommand(ctx context.Context, cmd *exec.Cmd, explicit bool) (*bgProc, error) {
+	bgMu.Lock()
+	defer bgMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if shuttingDown {
+		return nil, context.Canceled
+	}
+	if explicit && !roomForBackground() {
+		return nil, fmt.Errorf("后台命令达到 %d 个上限，请先用 KillBash 结束闲置命令", maxBackgroundCommands)
+	}
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-	if err := cmd.Start(); err != nil {
-		pw.Close()
+	defer pw.Close()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	tree, err := startCommandTree(cmd)
+	if err != nil {
 		pr.Close()
 		return nil, err
 	}
-	pw.Close() // 父进程不再持有写端,只剩子进程(组)持有;它们全退出后 pr 才 EOF
-	readerDone = make(chan struct{})
-	go func() {
-		_, _ = io.Copy(buf, pr)
-		pr.Close()
-		close(readerDone)
-	}()
-	return readerDone, nil
+	p := &bgProc{cmd: cmd, tree: tree, startedAt: time.Now(), leaderDone: make(chan struct{}), finished: make(chan struct{})}
+	activeCommands[p] = struct{}{}
+	if explicit {
+		p.register()
+	}
+	success, _ := ctx.Value(commandTurnKey{}).(*atomic.Bool)
+	p.stopCancel = context.AfterFunc(ctx, func() {
+		if !explicit || success == nil || !success.Load() {
+			_ = p.terminate()
+		}
+	})
+	readerDone := make(chan struct{})
+	go func() { _, _ = io.Copy(&p.buf, pr); pr.Close(); close(readerDone) }()
+	go p.reap(readerDone)
+	return p, nil
 }
 
 // backgroundHandoffResult 是"前台命令被切到后台"统一的返回文案(15s 预算到期 / 进程退出但
@@ -75,7 +88,7 @@ func backgroundHandoffResult(id, reason string) ToolResult {
 //
 //	command            (string) 要执行的命令
 //	cwd                (string, 可选) 工作目录
-//	timeout            (int,    可选) 超时秒数,默认 60(仅前台模式的硬上限;auto-bg 优先)
+//	timeout            (int,    可选) 超时秒数,默认 60(自动转后台后仍生效)
 //	run_in_background  (bool,   可选) true → 直接走后台路径,立即返回句柄
 //
 // 前台路径行为:
@@ -86,7 +99,7 @@ func RunCommand(args map[string]any) ToolResult {
 	return RunCommandContext(context.Background(), args)
 }
 
-// RunCommandContext stops a foreground command when its enclosing turn is canceled.
+// RunCommandContext keeps temporary commands bound to the enclosing turn.
 func RunCommandContext(ctx context.Context, args map[string]any) ToolResult {
 	if err := ctx.Err(); err != nil {
 		return ToolResult{Output: err.Error()}
@@ -101,109 +114,76 @@ func RunCommandContext(ctx context.Context, args map[string]any) ToolResult {
 	}
 	cwd, _ := args["cwd"].(string)
 
-	// 模型显式 run_in_background=true:直接走后台路径。
-	if toBool(args["run_in_background"]) {
-		return startBackground(command, cwd)
+	explicit := toBool(args["run_in_background"])
+	cmd, err := sandboxCmd(command, cwd)
+	if err != nil {
+		return ToolResult{Output: "沙箱启动失败: " + err.Error()}
 	}
-
+	p, err := startCommand(ctx, cmd, explicit)
+	if err != nil {
+		return ToolResult{Output: "启动失败: " + err.Error()}
+	}
+	if explicit {
+		return ToolResult{Output: fmt.Sprintf("已在后台启动 (id: %s)。用 BashOutput 读取输出，用 KillBash 结束。", p.id), Success: true}
+	}
 	timeout := toInt(args["timeout"], 60)
 	if timeout <= 0 {
 		timeout = 60
 	}
-	return runForegroundWithAutoHandoff(ctx, command, cwd, timeout)
+	return p.waitForeground(ctx, command, timeout)
 }
 
-// runForegroundWithAutoHandoff 前台启动命令,三路 select 等结果:
-//
-//	(A) 命令在 autoBackgroundBudget 内退出 → 返回输出
-//	(B) 超 autoBackgroundBudget,命令仍在跑 + 允许 auto-bg → 接管到 bg(同一进程,不杀),返回句柄
-//	(C) 超 timeout(硬上限)→ 杀进程,返回超时错误(老行为)
-//
-// 关键设计:auto-bg 路径**不杀进程**,只换管理模式;模型拿到 id 继续推进。
-func runForegroundWithAutoHandoff(ctx context.Context, command, cwd string, timeoutSec int) ToolResult {
-	cmd, err := sandboxCmd(command, cwd) // native=本地 shell;docker=容器内 exec
-	if err != nil {
-		return ToolResult{Output: "🛡️ 沙箱启动失败: " + err.Error(), Success: false}
+func (p *bgProc) waitForeground(ctx context.Context, command string, seconds int) ToolResult {
+	deadline := p.startedAt.Add(time.Duration(seconds) * time.Second)
+	timeout := time.NewTimer(time.Until(deadline))
+	defer timeout.Stop()
+	handoff := time.NewTimer(autoBackgroundBudget)
+	defer handoff.Stop()
+	var auto <-chan time.Time
+	if isAutoBackgroundAllowed(command) {
+		auto = handoff.C
 	}
-	setPgid(cmd) // 进程组化:auto-bg 后 KillBash 能整族杀;timeout 路径也能整族杀。
-
-	buf := &lockedBuffer{}
-	startedAt := time.Now()
-	readerDone, err := startWithPipe(cmd, buf) // *os.File 管道:Wait 只等进程退出,不被孤儿管道卡住
-	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("启动失败: %v", err), Success: false}
-	}
-
-	// Wait goroutine:命令进程退出时往 waitErrCh 写一个值。
-	// 完成路径由 select 消费;走 auto-bg 接管时由 adoptBackground 接管消费。
-	waitErrCh := make(chan error, 1)
-	go func() {
-		waitErrCh <- cmd.Wait()
-	}()
-
-	autoBgTimer := time.NewTimer(autoBackgroundBudget)
-	defer autoBgTimer.Stop()
-	timeoutTimer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
-	defer timeoutTimer.Stop()
-
-	// autoBgCh:首次触发后置 nil,select 上 nil channel 永远阻塞 = 该分支禁用。
-	// 用来处理"sleep 等不允许 auto-bg 的命令":自然 fallback 到等 waitErrCh 或 timeout。
-	autoBgCh := autoBgTimer.C
-
-	// finishOrAdopt:进程已退出(werr 是其退出结果)后的统一收尾 —— 等输出 goroutine 收尾抓全
-	// 残余输出;若 readerDrainGrace 内管道仍未 EOF(有后台子进程占着,典型是命令用 `&` 把 server
-	// 丢后台、shell 自己秒退),就切到后台给句柄,而不是当"已完成"返回把那个子进程漏成无主孤儿。
-	finishOrAdopt := func(werr error) ToolResult {
-		select {
-		case <-readerDone:
-			return formatForegroundResult(buf.drain(), werr)
-		case <-ctx.Done():
-			_ = killProc(cmd)
-			return ToolResult{Output: buf.drain() + "\n" + ctx.Err().Error()}
-		case <-time.After(readerDrainGrace):
-			id := adoptBackground(cmd, buf, startedAt, nil, readerDone)
-			return backgroundHandoffResult(id, "命令已返回,但仍有子进程在后台占用输出")
-		}
-	}
-
+	leader := p.leaderDone
+	reason := fmt.Sprintf("命令前台跑了 %s 仍未退出", autoBackgroundBudget)
 	for {
 		select {
 		case <-ctx.Done():
-			_ = killProc(cmd)
-			<-waitErrCh
-			return ToolResult{Output: buf.drain() + "\n" + ctx.Err().Error()}
-
-		case werr := <-waitErrCh:
-			// 进程已退出 → 收尾或(有后台子进程时)转后台。这正是 issue #20 的形态。
-			return finishOrAdopt(werr)
-
-		case <-autoBgCh:
-			// 微观竞态防御:autoBg 跟 wait 完成可能同时 ready,select 随机选一个。
-			// 若 wait 已就绪就走完成收尾(同样会在仍有后台子进程时转后台),不当"前台超时"处理。
-			select {
-			case werr := <-waitErrCh:
-				return finishOrAdopt(werr)
-			default:
+			_ = p.stop()
+			return ToolResult{Output: p.buf.drain() + "\n" + ctx.Err().Error()}
+		case <-timeout.C:
+			_ = p.stop()
+			return ToolResult{Output: p.buf.drain() + fmt.Sprintf("\n超时(%ds)", seconds)}
+		case <-p.finished:
+			if ctx.Err() != nil {
+				return ToolResult{Output: ctx.Err().Error()}
 			}
-			if !isAutoBackgroundAllowed(command) {
-				// 不允许 auto-bg(sleep 等)→ 禁用这一路,继续等 wait 或 timeout
-				autoBgCh = nil
-				continue
+			return formatForegroundResult(p.buf.drain(), p.exitErr)
+		case <-leader:
+			leader = nil
+			handoff.Reset(readerDrainGrace)
+			auto = handoff.C
+			reason = "命令已返回,但仍有子进程在后台占用输出"
+		case <-auto:
+			bgMu.Lock()
+			if _, running := activeCommands[p]; !running {
+				bgMu.Unlock()
+				return formatForegroundResult(p.buf.drain(), p.exitErr)
 			}
-			// 路径 B:接管到 bg,同一个进程继续跑(典型:前台 dev server 不带 `&`,进程一直活着)。
-			id := adoptBackground(cmd, buf, startedAt, waitErrCh, readerDone)
-			return backgroundHandoffResult(id, fmt.Sprintf("命令前台跑了 %s 仍未退出", autoBackgroundBudget))
-
-		case <-timeoutTimer.C:
-			// 路径 C:跑到了硬超时(此时仅可能是 sleep 等不允许 auto-bg 的命令在等)。
-			// 杀进程组,等 wait 收尾(避免 goroutine 泄漏),返回当前已有输出 + 超时标记。
-			_ = killProc(cmd)
-			<-waitErrCh
-			out := buf.drain()
-			return ToolResult{
-				Output:  out + fmt.Sprintf("\n超时(%ds)", timeoutSec),
-				Success: false,
+			if shuttingDown || ctx.Err() != nil {
+				bgMu.Unlock()
+				_ = p.stop()
+				return ToolResult{Output: context.Canceled.Error()}
 			}
+			if !roomForBackground() {
+				bgMu.Unlock()
+				_ = p.stop()
+				return ToolResult{Output: "后台命令达到上限，已停止本次命令"}
+			}
+			p.register()
+			// Handoff changes visibility only. The original timeout and cancellation remain active.
+			p.timeout = time.AfterFunc(time.Until(deadline), func() { _ = p.terminate() })
+			bgMu.Unlock()
+			return backgroundHandoffResult(p.id, reason)
 		}
 	}
 }

@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,111 +43,146 @@ func (l *lockedBuffer) drain() string {
 	return s
 }
 
-type bgProc struct {
-	id        string
-	cmd       *exec.Cmd
-	buf       *lockedBuffer
-	startedAt time.Time
+// The runner marks successful turns before releasing their context. Only
+// explicitly requested services may then outlive the turn.
+type commandTurnKey struct{}
 
-	mu      sync.Mutex
-	done    bool
-	exitErr error
+func WithCommandTurn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, commandTurnKey{}, new(atomic.Bool))
+}
+
+func CompleteCommandTurn(ctx context.Context) {
+	if success, _ := ctx.Value(commandTurnKey{}).(*atomic.Bool); success != nil {
+		success.Store(true)
+	}
+}
+
+const maxBackgroundCommands = 16
+
+type bgProc struct {
+	id                   string
+	cmd                  *exec.Cmd
+	buf                  lockedBuffer
+	startedAt            time.Time
+	leaderDone, finished chan struct{}
+	// Serialize OS handle use against release by the sole reaper.
+	mu              sync.Mutex
+	done            bool
+	exitErr         error
+	tree            commandTree
+	stopCancel      func() bool
+	timeout, expiry *time.Timer
 }
 
 var (
-	bgMu    sync.Mutex
-	bgProcs = map[string]*bgProc{}
-	bgSeq   int
+	bgMu           sync.Mutex
+	bgProcs        = map[string]*bgProc{}
+	activeCommands = map[*bgProc]struct{}{}
+	bgSeq          int
+	shuttingDown   bool
+	shutdownMu     sync.Mutex
 )
 
-// startBackground 启动一个常驻进程,立即返回句柄 id,不等它结束。
-func startBackground(command, cwd string) ToolResult {
-	cmd, err := sandboxCmd(command, cwd) // native=本地 shell;docker=容器内 exec
-	if err != nil {
-		return ToolResult{Output: "🛡️ 沙箱启动失败: " + err.Error(), Success: false}
+// bgMu protects registration, shutdown and the transition from foreground.
+// Finished handles remain readable for five minutes unless space is needed.
+func roomForBackground() bool {
+	if len(bgProcs) < maxBackgroundCommands {
+		return true
 	}
-	setPgid(cmd) // 单独进程组,便于 KillBash 连子进程一起杀(否则 node/vite 之类会成孤儿)
-
-	buf := &lockedBuffer{}
-	readerDone, err := startWithPipe(cmd, buf) // *os.File 管道,理由见 startWithPipe 注释
-	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("后台启动失败: %v", err), Success: false}
+	for id, p := range bgProcs {
+		if _, running := activeCommands[p]; !running {
+			p.expiry.Stop()
+			delete(bgProcs, id)
+			return true
+		}
 	}
+	return false
+}
 
-	bgMu.Lock()
+func (p *bgProc) register() {
 	bgSeq++
-	id := fmt.Sprintf("bash_%d", bgSeq)
-	p := &bgProc{id: id, cmd: cmd, buf: buf, startedAt: time.Now()}
-	bgProcs[id] = p
-	bgMu.Unlock()
+	p.id = fmt.Sprintf("bash_%d", bgSeq)
+	bgProcs[p.id] = p
+}
 
-	go func() {
-		werr := cmd.Wait() // 进程退出(拿退出码)
-		<-readerDone       // 再等管道 EOF:命令若用 `&` 派生了后台孙子进程,等它们也退了才算真 done
-		p.mu.Lock()
-		p.done = true
-		p.exitErr = werr
-		p.mu.Unlock()
-
-		// 延迟清理:进程退出 5 分钟后自动从 map 移除,防止 LLM 忘记调用 KillBash 导致内存泄漏。
-		// 5 分钟窗口足够让 LLM 读取最后输出(KillBash 会提前清理,不会等到这里)。
-		time.AfterFunc(5*time.Minute, func() {
+func (p *bgProc) reap(readerDone <-chan struct{}) {
+	err := p.cmd.Wait()
+	close(p.leaderDone)
+	<-readerDone
+	bgMu.Lock()
+	defer bgMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopCancel()
+	p.stopCancel = nil
+	if p.timeout != nil {
+		p.timeout.Stop()
+	}
+	p.tree.close()
+	p.exitErr, p.done = err, true
+	delete(activeCommands, p)
+	if id := p.id; bgProcs[id] == p {
+		p.expiry = time.AfterFunc(5*time.Minute, func() {
 			bgMu.Lock()
-			delete(bgProcs, p.id)
+			delete(bgProcs, id)
 			bgMu.Unlock()
 		})
-	}()
+	}
+	close(p.finished)
+}
 
-	return ToolResult{
-		Output: fmt.Sprintf(
-			"已在后台启动 (id: %s)。\n"+
-				"- 用 BashOutput(id=%q) 读输出并查看是否就绪;\n"+
-				"- 服务通常不会立刻就绪,稍等再读,或在命令里探活(如 curl);\n"+
-				"- 用完务必 KillBash(id=%q) 结束,否则会一直占用端口/资源。",
-			id, id, id),
-		Success: true,
+func (p *bgProc) terminate() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.done {
+		return nil
+	}
+	return p.tree.kill()
+}
+
+func (p *bgProc) stop() error {
+	if err := p.terminate(); err != nil {
+		return err
+	}
+	select {
+	case <-p.finished:
+		return nil
+	case <-time.After(3 * time.Second):
+		return errors.New("进程仍未退出")
 	}
 }
 
-// adoptBackground 把一个已经 cmd.Start() 起来、stdout/stderr 都指向 buf 的前台命令
-// 接管到后台子系统:不杀进程,只换管理模式。返回分配的句柄 id。
-//
-// 用在 RunCommand 的 auto-handoff 路径:命令前台跑超过预算仍未退出,直接交给 bg,
-// 这样 `python -m http.server &` 这类命令(包括正确不带 `&` 的)能继续提供服务,
-// 模型用 BashOutput / KillBash 接力,验证步骤照旧能跑(对照 issue #20)。
-//
-// done 的判据统一为 readerDone 关闭(管道 EOF = 所有占着输出的进程都退了),而非只看 leader
-// 进程退出 —— 否则 `<server> &` 会在 shell 秒退时被误判为"已结束"。waitErrCh 仅用来取退出码,可为 nil:
-//   - 非 nil(15s 预算路径,进程还在跑)→ 从中取退出码,再等 readerDone 才算 done。
-//   - nil(进程已退出、仍有后台子进程占着输出的收尾路径)→ 只靠 readerDone 判 done,
-//     退出码无从得知(占着管道的是被 `&` 派生的孙子进程),exitErr 记 nil。
-func adoptBackground(cmd *exec.Cmd, buf *lockedBuffer, startedAt time.Time, waitErrCh <-chan error, readerDone <-chan struct{}) string {
+// StopCommands shuts down the workspace's foreground and background trees.
+// Signal all of them before waiting, with one shared shutdown deadline.
+func StopCommands() {
+	shutdownMu.Lock()
+	defer shutdownMu.Unlock()
 	bgMu.Lock()
-	bgSeq++
-	id := fmt.Sprintf("bash_%d", bgSeq)
-	p := &bgProc{id: id, cmd: cmd, buf: buf, startedAt: startedAt}
-	bgProcs[id] = p
-	bgMu.Unlock()
-
-	go func() {
-		var werr error
-		if waitErrCh != nil {
-			werr = <-waitErrCh
+	shuttingDown = true
+	defer func() { bgMu.Lock(); shuttingDown = false; bgMu.Unlock() }()
+	pending := make([]*bgProc, 0, len(activeCommands))
+	for p := range activeCommands {
+		pending = append(pending, p)
+	}
+	for _, p := range bgProcs {
+		if p.expiry != nil {
+			p.expiry.Stop()
 		}
-		<-readerDone
-		p.mu.Lock()
-		p.done = true
-		p.exitErr = werr
-		p.mu.Unlock()
-
-		// 延迟清理:进程退出 5 分钟后自动从 map 移除,防止内存泄漏。
-		time.AfterFunc(5*time.Minute, func() {
-			bgMu.Lock()
-			delete(bgProcs, p.id)
-			bgMu.Unlock()
-		})
-	}()
-	return id
+	}
+	clear(bgProcs)
+	bgMu.Unlock()
+	for _, p := range pending {
+		_ = p.terminate()
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for _, p := range pending {
+		select {
+		case <-p.finished:
+		case <-deadline.C:
+			return
+		}
+	}
 }
 
 func lookupBg(args map[string]any) (*bgProc, string) {
@@ -204,20 +241,20 @@ func KillBash(args map[string]any) ToolResult {
 	alreadyDone := p.done
 	p.mu.Unlock()
 
-	var killErr error
-	if !alreadyDone { // 已退出就不必再杀(killProc 仍对竞态下的"已退出"容错)
-		killErr = killProc(p.cmd)
+	if err := p.stop(); err != nil {
+		return ToolResult{Output: fmt.Sprintf("结束 %s 时出错: %v", p.id, err)}
 	}
 
 	bgMu.Lock()
+	if p.expiry != nil {
+		p.expiry.Stop()
+	}
 	delete(bgProcs, p.id)
 	bgMu.Unlock()
 
 	tail := p.buf.drain()
 	var msg string
 	switch {
-	case killErr != nil:
-		msg = fmt.Sprintf("结束 %s 时出错: %v", p.id, killErr)
 	case alreadyDone:
 		msg = fmt.Sprintf("%s 已自行退出,已从列表移除。", p.id)
 	default:
@@ -226,7 +263,7 @@ func KillBash(args map[string]any) ToolResult {
 	if tail != "" {
 		msg += "\n剩余输出:\n" + tail
 	}
-	return ToolResult{Output: msg, Success: killErr == nil}
+	return ToolResult{Output: msg, Success: true}
 }
 
 // toBool 把 LLM 传来的布尔参数归一(可能是 bool 或字符串)。
