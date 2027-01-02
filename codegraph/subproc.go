@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -34,6 +35,7 @@ var (
 
 // buildEnvelope 是子进程 gob 回传父进程的产物(只传原始数据,索引在父进程重放重建)。
 type buildEnvelope struct {
+	Sizes    map[string]int64
 	Symbols  []Symbol
 	Refs     []Ref
 	Edges    []Edge
@@ -46,6 +48,11 @@ func BuildAndEncode(root, mode string, w io.Writer) error {
 	startMemWatchdog()
 
 	ix := &Index{root: root} // 子进程只需 root;assemble/goPreciseCallEdges 不依赖其它字段
+	if mode == "delta" {
+		if err := json.NewDecoder(io.LimitReader(os.Stdin, 4<<20)).Decode(&ix.delta); err != nil {
+			return err
+		}
+	}
 	var (
 		g        *Graph
 		degraded bool
@@ -64,7 +71,7 @@ func BuildAndEncode(root, mode string, w io.Writer) error {
 		return err
 	}
 	return gob.NewEncoder(w).Encode(buildEnvelope{
-		Symbols: g.Symbols, Refs: g.RawRefs, Edges: g.RawEdges, Degraded: degraded,
+		Sizes: g.sizes, Symbols: g.Symbols, Refs: g.RawRefs, Edges: g.RawEdges, Degraded: degraded,
 	})
 }
 
@@ -88,23 +95,27 @@ func startMemWatchdog() {
 // buildViaSubprocess 父进程:exec 自己建图,gob 收结果。
 //   - 子进程**启动失败**(环境禁 exec 等)→ 回退到进程内构建(保功能;OOM 概率低)。
 //   - 子进程**跑起来后失败**(超内存自杀 / 超时被杀 / 出错)→ 降级:返回 (nil, true, err),不进程内重试(会重蹈 OOM)。
-func buildViaSubprocess(root, mode string) (*Graph, bool, error) {
+func buildViaSubprocess(root, mode string, paths ...string) (*Graph, bool, error) {
 	if !useSubprocessBuild {
-		return inProcessBuild(root, mode) // 测试 / 显式关闭 → 进程内
+		return inProcessBuild(root, mode, paths...) // 测试 / 显式关闭 → 进程内
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return inProcessBuild(root, mode) // 拿不到自身路径 → 回退
+		return inProcessBuild(root, mode, paths...) // 拿不到自身路径 → 回退
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), subprocBuildTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, self, "__codegraph-build", root, mode)
+	if mode == "delta" {
+		data, _ := json.Marshal(paths)
+		cmd.Stdin = bytes.NewReader(data)
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
 
 	if err := cmd.Start(); err != nil {
-		return inProcessBuild(root, mode) // 起不来(环境禁 exec)→ 回退进程内
+		return inProcessBuild(root, mode, paths...) // 起不来(环境禁 exec)→ 回退进程内
 	}
 	if err := cmd.Wait(); err != nil {
 		// 起来了但失败(看门狗自杀 / 超时 / panic)→ 降级,绝不进程内重试
@@ -114,12 +125,14 @@ func buildViaSubprocess(root, mode string) (*Graph, bool, error) {
 	if err := gob.NewDecoder(&out).Decode(&env); err != nil {
 		return nil, true, fmt.Errorf("codegraph 子进程结果解码失败: %w", err)
 	}
-	return rebuildFromRaw(env.Symbols, env.Refs, env.Edges), env.Degraded, nil
+	g := rebuildFromRaw(env.Symbols, env.Refs, env.Edges)
+	g.sizes = env.Sizes
+	return g, env.Degraded, nil
 }
 
 // inProcessBuild 进程内构建(仅在子进程**无法启动**时回退用)。
-func inProcessBuild(root, mode string) (*Graph, bool, error) {
-	ix := &Index{root: root}
+func inProcessBuild(root, mode string, paths ...string) (*Graph, bool, error) {
+	ix := &Index{root: root, delta: paths}
 	if mode == "precise" {
 		if edges, ok := goPreciseCallEdges(root); ok {
 			return ix.assemble(edges, true)

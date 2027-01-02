@@ -3,9 +3,11 @@ package codegraph
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,11 +239,12 @@ type Index struct {
 	g  *Graph
 	st atomic.Int32 // Status,无锁读供状态栏用
 
-	gPrecise       bool   // 当前 ix.g 是否已是精确图
-	goSig          string // ix.g 精确图对应的 Go 文件签名
-	preciseRunning bool   // 后台精确解析是否在跑(避免并发重复)
+	gPrecise       bool // 当前 ix.g 是否已是精确图
+	dirty          map[string]bool
+	revision       uint64
+	delta          []string // non-nil only in the parser subprocess
+	preciseRunning bool     // 后台精确解析是否在跑(避免并发重复)
 
-	rebuildMu    sync.Mutex  // 保护 rebuildTimer
 	rebuildTimer *time.Timer // Invalidate 后的防抖重建定时器(连续编辑只在静默后重建一次)
 }
 
@@ -295,161 +298,194 @@ func (ix *Index) Prewarm() {
 	ix.setStatus(StatusLoading)
 	go func() {
 		ix.mu.Lock()
+		defer ix.mu.Unlock()
 		if ix.g == nil {
-			g, degraded, err := buildViaSubprocess(ix.root, "quick")
-			if err != nil {
-				ix.mu.Unlock()
-				ix.setStatus(StatusIdle)
-				return
-			}
-			ix.g = g
-			ix.gPrecise = false
-			ix.mu.Unlock()
-			ix.setStatusBuilt(degraded)
-			return
+			_, _ = ix.refreshLocked()
 		}
-		ix.mu.Unlock()
-		ix.setStatus(StatusReady)
 	}()
 }
 
-// Graph 返回图谱(快图,首次调用时构建并缓存),并在后台异步把 Go 调用边升级为精确版。
-// 危险根:返回空图,绝不遍历。
 func (ix *Index) Graph() (*Graph, error) {
 	if ix.forbidden {
 		return newGraph(), nil
 	}
 	ix.mu.Lock()
-	if ix.g != nil {
-		g := ix.g
-		ix.mu.Unlock()
-		ix.maybePrecise()
-		return g, nil
+	defer ix.mu.Unlock()
+	if ix.g == nil || ix.Status() == StatusStale {
+		if _, err := ix.refreshLocked(); err != nil {
+			return nil, err
+		}
 	}
-	g, degraded, err := buildViaSubprocess(ix.root, "quick") // 快图:语法近似
-	if err != nil {
-		ix.mu.Unlock()
-		ix.setStatus(StatusIdle)
-		return nil, err
-	}
-	ix.g = g
-	ix.gPrecise = false
-	ix.mu.Unlock()
-	ix.setStatusBuilt(degraded)
-	if !degraded {
-		ix.maybePrecise() // 已降级则不再追加跑更重的精确解析
-	}
-	return g, nil
+	ix.preciseLocked()
+	return ix.g, nil
 }
 
-// Reindex 丢弃缓存并立即重建快图,返回符号数(精确升级仍走后台)。
 func (ix *Index) Reindex() (int, error) {
 	if ix.forbidden {
 		return 0, fmt.Errorf("代码图谱已禁用:%s", ix.reason)
 	}
 	ix.mu.Lock()
-	g, degraded, err := buildViaSubprocess(ix.root, "quick")
-	if err != nil {
-		ix.mu.Unlock()
-		return 0, err
-	}
-	ix.g = g
-	ix.gPrecise = false
-	n := len(g.Symbols)
-	ix.mu.Unlock()
-	ix.setStatusBuilt(degraded)
-	if !degraded {
-		ix.maybePrecise()
-	}
-	return n, nil
-}
-
-// Invalidate 标记缓存失效并安排后台重建。供文件被编辑后调用(增量刷新的简化版)。
-// 只有"已构建过"(就绪/降级)的图谱被改动才降级成"待更新"并排队重建;从没构建过(idle)的
-// 维持 idle —— 否则模型还没用过图谱、只是改了个文件,状态就会错误地跳成"更新"。
-//
-// 重建走防抖后台任务:不再等下次 Graph() 查询(那次查询可能永远不来,状态就会一直卡在"更新")。
-func (ix *Index) Invalidate() {
-	ix.mu.Lock()
+	defer ix.mu.Unlock()
 	ix.g = nil
-	ix.gPrecise = false
-	ix.mu.Unlock()
-
-	switch Status(ix.st.Load()) {
-	case StatusReady, StatusDegraded:
-		ix.setStatus(StatusStale)
-		ix.scheduleRebuild()
+	n, err := ix.refreshLocked()
+	if err == nil {
+		ix.preciseLocked()
 	}
+	return n, err
 }
 
-// scheduleRebuild 在静默窗口后于后台重建快图,把状态从"更新"刷回"就绪"。
-// 连续编辑会不断重置定时器,因此只在最后一次编辑静默 rebuildDebounce 后重建一次。
-func (ix *Index) scheduleRebuild() {
-	if ix.forbidden {
+// Invalidate is for changes with no known file set.
+func (ix *Index) Invalidate() { ix.invalidate("") }
+
+func (ix *Index) InvalidateFile(path string) {
+	rel, err := filepath.Rel(ix.root, path)
+	if err != nil || !filepath.IsLocal(rel) {
 		return
 	}
-	ix.rebuildMu.Lock()
-	defer ix.rebuildMu.Unlock()
+	rel = filepath.ToSlash(rel)
+	parts := strings.Split(rel, "/")
+	for _, name := range parts[:len(parts)-1] {
+		if shouldSkipDir(name) {
+			return
+		}
+	}
+	switch filepath.Base(rel) {
+	case "go.mod", "go.sum", "go.work":
+		ix.Invalidate()
+		return
+	}
+	if parserFor(rel) != nil {
+		ix.invalidate(rel)
+	}
+}
+
+func (ix *Index) invalidate(rel string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.g == nil && ix.Status() != StatusStale {
+		return
+	}
+	if rel == "" || ix.Status() == StatusDegraded || len(ix.dirty) >= 1024 {
+		ix.g = nil
+		ix.dirty = nil
+	} else if ix.g != nil {
+		if ix.dirty == nil {
+			ix.dirty = map[string]bool{}
+		}
+		ix.dirty[rel] = true
+	}
+	if rel == "" || strings.HasSuffix(rel, ".go") {
+		ix.gPrecise = false
+	}
+	ix.revision++
+	revision := ix.revision
+	ix.setStatus(StatusStale)
 	if ix.rebuildTimer != nil {
 		ix.rebuildTimer.Stop()
 	}
 	ix.rebuildTimer = time.AfterFunc(rebuildDebounce, func() {
 		ix.mu.Lock()
-		if ix.g != nil { // 期间已有查询重建过,直接置就绪即可
-			ix.mu.Unlock()
-			ix.setStatus(StatusReady)
-			return
-		}
-		g, degraded, err := buildViaSubprocess(ix.root, "quick")
-		if err != nil {
-			ix.mu.Unlock()
-			return // 建失败:保持"更新",留待下次编辑或查询再试
-		}
-		ix.g = g
-		ix.gPrecise = false
-		ix.mu.Unlock()
-		ix.setStatusBuilt(degraded)
-		if !degraded {
-			ix.maybePrecise()
+		defer ix.mu.Unlock()
+		if ix.revision == revision {
+			_, _ = ix.refreshLocked()
 		}
 	})
 }
 
-// maybePrecise 在后台把当前快图升级成精确图(若有 Go 代码且尚未精确)。
-// 命中 Go 签名缓存就复用,否则跑 go/types(慢);全程不阻塞调用方,跑完原子换图。
-func (ix *Index) maybePrecise() {
-	if ix.forbidden {
-		return // 危险根:绝不跑 go/types(会扫整棵依赖树)
+func (ix *Index) refreshLocked() (int, error) {
+	ix.revision++
+	if ix.rebuildTimer != nil {
+		ix.rebuildTimer.Stop()
+		ix.rebuildTimer = nil
 	}
-	// 体量门控(issue #115):Go 源码过大就跳过精确 pass,避免 go/packages 把整棵依赖树
-	// load 进内存导致 OOM。保留已建好的有界快图即可。
-	if files, bytes := ix.goCorpusStats(); files == 0 || files > maxPreciseGoFiles || bytes > maxPreciseGoBytes {
-		return
+	var g *Graph
+	var err error
+	var degraded bool
+	if ix.g != nil && len(ix.dirty) > 0 {
+		paths := make([]string, 0, len(ix.dirty))
+		for path := range ix.dirty {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		var patch *Graph
+		patch, degraded, err = buildViaSubprocess(ix.root, "delta", paths...)
+		if err == nil && !degraded {
+			g = mergeFiles(ix.g, patch, ix.dirty)
+		}
 	}
-	sig := ix.goSignature()
-	if sig == "" {
-		return // 没有 Go 文件,免跑
+	if err == nil && g == nil {
+		ix.gPrecise = false
+		g, degraded, err = buildViaSubprocess(ix.root, "quick")
 	}
-	ix.mu.Lock()
-	if ix.preciseRunning || (ix.gPrecise && ix.goSig == sig) {
-		ix.mu.Unlock()
+	if err != nil {
+		ix.setStatus(StatusIdle)
+		ix.g = nil
+		return 0, err
+	}
+	ix.g, ix.dirty = g, nil
+	ix.setStatusBuilt(degraded)
+	return len(g.Symbols), nil
+}
+
+// Rebuild lookup tables in memory. Never mutate a snapshot held by a query.
+func mergeFiles(old, patch *Graph, dirty map[string]bool) *Graph {
+	g := newGraph()
+	g.sizes = make(map[string]int64)
+	var bytes int64
+	for _, src := range []*Graph{old, patch} {
+		keep := func(path string) bool { return src == patch || !dirty[path] }
+		for path, n := range src.sizes {
+			if keep(path) {
+				g.sizes[path] = n
+				bytes += n
+			}
+		}
+		if len(g.sizes) > maxIndexFiles || bytes > maxIndexBytes {
+			return nil
+		}
+		for _, s := range src.Symbols {
+			if keep(s.File) {
+				g.addSymbol(s)
+			}
+		}
+		for _, r := range src.RawRefs {
+			if keep(r.File) {
+				g.addRef(r)
+			}
+		}
+		for _, e := range src.RawEdges {
+			if keep(e.File) {
+				g.addEdge(e)
+			}
+		}
+	}
+	return g
+}
+
+// Precise Go analysis runs only on demand. Never publish an obsolete build.
+func (ix *Index) preciseLocked() {
+	if ix.gPrecise || ix.preciseRunning || ix.Status() != StatusReady {
 		return
 	}
 	ix.preciseRunning = true
-	ix.mu.Unlock()
-
+	revision := ix.revision
 	go func() {
-		// 精确解析(goPreciseCallEdges + 重新 assemble)整体在受内存限额的子进程里跑,
-		// 成功才原子换上精确图;失败 / 降级则保持当前快图。
-		g2, _, err := buildViaSubprocess(ix.root, "precise")
-		ix.mu.Lock()
-		if err == nil && g2 != nil {
-			ix.g = g2
-			ix.gPrecise = true
-			ix.goSig = sig
+		var result *Graph
+		if files, n := ix.goCorpusStats(); files > 0 && files <= maxPreciseGoFiles && n <= maxPreciseGoBytes {
+			if g, degraded, err := buildViaSubprocess(ix.root, "precise"); err == nil && !degraded {
+				result = g
+			}
 		}
+		ix.mu.Lock()
+		defer ix.mu.Unlock()
 		ix.preciseRunning = false
-		ix.mu.Unlock()
+		if revision != ix.revision {
+			return
+		}
+		if result != nil {
+			ix.g = result
+		}
+		ix.gPrecise = true
 	}()
 }
 
@@ -463,7 +499,13 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 		bytes    int64
 		deadline = time.Now().Add(maxIndexDuration)
 	)
-	err := filepath.WalkDir(ix.root, func(path string, d fs.DirEntry, err error) error {
+	g.sizes = map[string]int64{}
+	root, err := os.OpenRoot(ix.root)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	visit := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // 单个条目出错就跳过,别中断整次遍历
 		}
@@ -484,10 +526,22 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > maxFileSize {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
 			return nil
 		}
-		src, err := os.ReadFile(path)
+		local, err := filepath.Rel(ix.root, path)
+		if err != nil {
+			return nil
+		}
+		f, err := root.Open(local)
+		if err != nil {
+			return nil
+		}
+		src, err := io.ReadAll(io.LimitReader(f, min(maxFileSize+1, info.Size()+1)))
+		f.Close()
+		if int64(len(src)) != info.Size() {
+			return nil
+		}
 		if err != nil {
 			return nil
 		}
@@ -510,6 +564,7 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 			rel = path
 		}
 		rel = filepath.ToSlash(rel)
+		g.sizes[rel] = int64(len(src))
 		res, perr := p.Parse(rel, src)
 		if perr != nil {
 			return nil // 坏文件跳过,不污染整体
@@ -531,7 +586,27 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 			g.addEdge(e)
 		}
 		return nil
-	})
+	}
+	if ix.delta == nil {
+		err = filepath.WalkDir(ix.root, visit)
+	} else {
+		for _, rel := range ix.delta {
+			if !filepath.IsLocal(rel) {
+				return nil, false, fmt.Errorf("invalid index path")
+			}
+			path := filepath.Join(ix.root, rel)
+			info, e := root.Lstat(rel)
+			if os.IsNotExist(e) {
+				continue
+			}
+			if e != nil {
+				return nil, false, e
+			}
+			if visit(path, fs.FileInfoToDirEntry(info), nil) != nil {
+				break
+			}
+		}
+	}
 	if err != nil {
 		return nil, degraded, err
 	}
@@ -548,7 +623,7 @@ func (ix *Index) assemble(preciseGoCalls []Edge, usePrecise bool) (_ *Graph, deg
 }
 
 // goCorpusStats 统计 workspace 内(跳过 skipDirs/隐藏目录)的 .go 文件数与总字节,只 stat 不读。
-// 用于精确 pass 的体量门控(issue #115)。skip 规则与 assemble/goSignature 一致,
+// 用于精确 pass 的体量门控(issue #115)。skip 规则与 assemble 一致,
 // 因此不数 vendor/依赖/.git,约等于「module 自身会被 ./... 精确解析的 Go 源码量」。
 func (ix *Index) goCorpusStats() (files int, bytes int64) {
 	_ = filepath.WalkDir(ix.root, func(path string, d fs.DirEntry, err error) error {
@@ -571,29 +646,4 @@ func (ix *Index) goCorpusStats() (files int, bytes int64) {
 		return nil
 	})
 	return files, bytes
-}
-
-// goSignature 扫 workspace 里所有 .go 文件的大小+修改时间,拼成签名;Go 没变签名就不变。
-// 只 stat 不读内容,便宜。
-func (ix *Index) goSignature() string {
-	var b strings.Builder
-	_ = filepath.WalkDir(ix.root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if path != ix.root && shouldSkipDir(name) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(path, ".go") {
-			if info, e := d.Info(); e == nil {
-				fmt.Fprintf(&b, "%s:%d:%d;", path, info.Size(), info.ModTime().UnixNano())
-			}
-		}
-		return nil
-	})
-	return b.String()
 }
