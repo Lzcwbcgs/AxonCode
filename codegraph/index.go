@@ -228,7 +228,8 @@ func isAncestor(dir, target string) bool {
 // 精确结果按 Go 文件变动事件缓存:只在 .go 真变了才重算,非 Go 编辑直接复用,避免反复付那份开销。
 // 内存态、单进程;落盘增量索引留作后续优化。
 type Index struct {
-	root string
+	root      string // Physical root used for traversal and delta parsing.
+	rootAlias string // Original workspace spelling, if different.
 
 	// 由 NewIndex 在创建时算定的根目录安全等级(见 classifyRoot),全程只读。
 	forbidden bool   // 危险根:一切构建入口直接拒绝
@@ -272,14 +273,18 @@ func (ix *Index) setStatusBuilt(degraded bool) {
 // NewIndex 创建绑定到 root(workspace 绝对路径)的索引,此时还未构建。
 // 创建时即算定根目录的安全等级:危险根直接置为禁用,后续一切构建入口都会拒绝。
 func NewIndex(root string) *Index {
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	var alias string
 	forbidden, isProject, reason := classifyRoot(root)
 	// WalkDir does not follow a symlink at its root. Match the physical paths
 	// used by writes, preserving safety checks on both spellings.
 	if physical, err := filepath.EvalSymlinks(root); !forbidden && err == nil && root != physical {
-		root = physical
+		alias, root = root, physical
 		forbidden, isProject, reason = classifyRoot(root)
 	}
-	ix := &Index{root: root, forbidden: forbidden, isProject: isProject, reason: reason}
+	ix := &Index{root: root, rootAlias: alias, forbidden: forbidden, isProject: isProject, reason: reason}
 	if forbidden {
 		ix.setStatus(StatusDisabled)
 	}
@@ -346,10 +351,43 @@ func (ix *Index) Reindex() (int, error) {
 // Invalidate is for changes with no known file set.
 func (ix *Index) Invalidate() { ix.invalidate("") }
 
+// indexPath maps a write back to the relative key used by assemble. The
+// file may have been deleted, so never require it to exist.
+func (ix *Index) indexPath(path string) (string, bool) {
+	path = filepath.Clean(path)
+	for _, root := range []string{ix.rootAlias, ix.root} {
+		if root == "" {
+			continue
+		}
+		if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+			return rel, true
+		}
+	}
+	// Another alias (e.g. a mapped drive) may survive EvalSymlinks. Only on
+	// this slow path, find the workspace by directory identity. Missing parent
+	// directories do not prevent matching the root after a subtree deletion.
+	if !filepath.IsAbs(path) {
+		return "", false
+	}
+	root, err := os.Stat(ix.root)
+	if err != nil {
+		return "", false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(root, info) {
+			rel, err := filepath.Rel(dir, path)
+			return rel, err == nil && filepath.IsLocal(rel)
+		}
+		if dir == filepath.Dir(dir) {
+			return "", false
+		}
+	}
+}
+
 func (ix *Index) InvalidateFile(path string) {
-	rel, err := filepath.Rel(ix.root, path)
-	if err != nil || !filepath.IsLocal(rel) {
-		// Volume aliases (e.g. SUBST) may survive EvalSymlinks.
+	rel, ok := ix.indexPath(path)
+	if !ok {
+		// Unknown writes must not leave a stale graph marked ready.
 		ix.Invalidate()
 		return
 	}
