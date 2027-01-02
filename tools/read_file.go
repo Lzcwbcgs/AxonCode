@@ -56,7 +56,7 @@ func (v *FileVersions) readFile(ctx context.Context, args map[string]any) ToolRe
 	}
 	info, data, err := fileTarget{name: target}.snapshot(maxFileBytes)
 	if errors.Is(err, errSnapshotTooLarge) {
-		return ToolResult{Output: "文件过大（>10MB）", Success: false}
+		return ToolResult{Output: errSnapshotTooLarge.Error(), Success: false}
 	}
 
 	if err != nil {
@@ -79,10 +79,10 @@ func formatReadOutput(data []byte, args map[string]any) string {
 
 	text := string(data)
 	count := strings.Count(text, "\n") + 1
-	if offset > count {
+	if limit <= 0 || offset > count {
 		return "(空范围)"
 	}
-	end := offset - 1 + min(max(0, limit), count-offset+1)
+	end := offset - 1 + min(limit, count-offset+1)
 	var sb strings.Builder
 	i := 0
 	for line := range strings.SplitSeq(text, "\n") {

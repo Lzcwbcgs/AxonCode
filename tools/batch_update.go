@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"hash/maphash"
 	"io"
@@ -64,10 +63,8 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 	}
 	raw := string(data)
 	content, crlf := toLF(raw)
-	// Unified diff materializes per-line records in both versions.
-	const maxDiffLines = 256 * 1024
-	if strings.Count(content, "\n") >= maxDiffLines {
-		return ToolResult{Output: "批量差异行数超过上限，请分次使用单项编辑"}
+	if exceedsDiffLines(content) {
+		return ToolResult{Output: errDiffLines.Error()}
 	}
 	matches := make([]batchMatch, len(items))
 	remaining := maxFileBytes
@@ -110,8 +107,8 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 	if updated == raw {
 		return ToolResult{Output: "错误: 整批替换后内容未变"}
 	}
-	if strings.Count(updated, "\n") >= maxDiffLines {
-		return ToolResult{Output: "批量差异行数超过上限，请分次使用单项编辑"}
+	if exceedsDiffLines(updated) {
+		return ToolResult{Output: errDiffLines.Error()}
 	}
 	diff, err := udiff.ToUnifiedDiff(path, path, content, edits, 3)
 	if err != nil {
@@ -156,8 +153,6 @@ func (t fileTarget) snapshot(limit int64) (os.FileInfo, []byte, error) {
 	data, err := readSnapshot(f, info, limit)
 	return info, data, err
 }
-
-var errSnapshotTooLarge = errors.New("文件过大，超过 10 MiB 上限")
 
 func readSnapshot(r io.Reader, info os.FileInfo, limit int64) ([]byte, error) {
 	if limit < 0 || limit > maxFileBytes {
