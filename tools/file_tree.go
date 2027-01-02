@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,11 @@ import (
 //
 //	path  (string)      根目录（默认当前目录）
 //	depth (int, 可选)   最大深度，默认 3
-func FileTree(args map[string]any) ToolResult {
+func FileTree(args map[string]any) ToolResult { return fileTreeContext(context.Background(), args) }
+func fileTreeContext(ctx context.Context, args map[string]any) ToolResult {
+	if ctx.Err() != nil {
+		return ToolResult{Output: ctx.Err().Error()}
+	}
 	root, _ := args["path"].(string)
 	if root == "" {
 		root, _ = os.Getwd()
@@ -37,14 +42,14 @@ func FileTree(args map[string]any) ToolResult {
 
 	var sb strings.Builder
 	sb.WriteString(absRoot + "\n")
-	walk(&sb, absRoot, "", 1, depth)
-	return ToolResult{Output: sb.String(), Success: true}
+	err = walk(ctx, new(scanBudget), &sb, absRoot, "", 1, min(depth, maxScanDepth))
+	return scanResult(ctx, &sb, err)
 }
 
-func walk(sb *strings.Builder, dir, prefix string, cur, max int) {
-	entries, err := os.ReadDir(dir)
+func walk(ctx context.Context, b *scanBudget, sb *strings.Builder, dir, prefix string, cur, max int) error {
+	entries, err := b.readDir(ctx, dir)
 	if err != nil {
-		return
+		return err
 	}
 	visible := entries[:0]
 	for _, e := range entries {
@@ -62,6 +67,12 @@ func walk(sb *strings.Builder, dir, prefix string, cur, max int) {
 	})
 
 	for i, e := range visible {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if sb.Len() >= maxScanOutput {
+			return errScanLimit
+		}
 		last := i == len(visible)-1
 		branch := "├── "
 		nextPrefix := prefix + "│   "
@@ -75,7 +86,10 @@ func walk(sb *strings.Builder, dir, prefix string, cur, max int) {
 		}
 		fmt.Fprintf(sb, "%s%s%s\n", prefix, branch, name)
 		if e.IsDir() && cur < max {
-			walk(sb, filepath.Join(dir, e.Name()), nextPrefix, cur+1, max)
+			if err := walk(ctx, b, sb, filepath.Join(dir, e.Name()), nextPrefix, cur+1, max); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
