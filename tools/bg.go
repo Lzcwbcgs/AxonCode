@@ -60,15 +60,16 @@ func CompleteCommandTurn(ctx context.Context) {
 const maxBackgroundCommands = 16
 
 type bgProc struct {
-	id                   string
-	cmd                  *exec.Cmd
-	buf                  lockedBuffer
-	startedAt            time.Time
-	leaderDone, finished chan struct{}
+	id                               string
+	cmd                              *exec.Cmd
+	buf                              lockedBuffer
+	startedAt                        time.Time
+	leaderDone, readerDone, finished chan struct{}
 	// Serialize OS handle use against release by the sole reaper.
 	mu              sync.Mutex
 	done            bool
 	exitErr         error
+	stopReason      string
 	tree            commandTree
 	stopCancel      func() bool
 	timeout, expiry *time.Timer
@@ -105,10 +106,10 @@ func (p *bgProc) register() {
 	bgProcs[p.id] = p
 }
 
-func (p *bgProc) reap(readerDone <-chan struct{}) {
+func (p *bgProc) reap() {
 	err := p.cmd.Wait()
 	close(p.leaderDone)
-	<-readerDone
+	<-p.readerDone
 	bgMu.Lock()
 	defer bgMu.Unlock()
 	p.mu.Lock()
@@ -131,17 +132,32 @@ func (p *bgProc) reap(readerDone <-chan struct{}) {
 	close(p.finished)
 }
 
-func (p *bgProc) terminate() error {
+func (p *bgProc) terminate(reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.done {
+	if p.done || p.stopReason != "" {
 		return nil
 	}
-	return p.tree.kill()
+	// The OS process and its pipe can finish before the reaper gets bgMu.
+	// A late timer must not overwrite a natural exit or signal a stale group.
+	select {
+	case <-p.leaderDone:
+		select {
+		case <-p.readerDone:
+			return nil
+		default:
+		}
+	default:
+	}
+	if err := p.tree.kill(); err != nil {
+		return err
+	}
+	p.stopReason = reason
+	return nil
 }
 
-func (p *bgProc) stop() error {
-	if err := p.terminate(); err != nil {
+func (p *bgProc) stop(reason string) error {
+	if err := p.terminate(reason); err != nil {
 		return err
 	}
 	select {
@@ -172,7 +188,7 @@ func StopCommands() {
 	clear(bgProcs)
 	bgMu.Unlock()
 	for _, p := range pending {
-		_ = p.terminate()
+		_ = p.terminate("工作区关闭")
 	}
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
@@ -202,8 +218,14 @@ func lookupBg(args map[string]any) (*bgProc, string) {
 // statusLine 描述后台进程当前状态(运行中 / 已退出+退出码)。
 func (p *bgProc) statusLine() string {
 	p.mu.Lock()
-	done, exitErr := p.done, p.exitErr
+	done, exitErr, reason := p.done, p.exitErr, p.stopReason
 	p.mu.Unlock()
+	if reason != "" {
+		if !done {
+			return fmt.Sprintf("[结束中] %s，%s", p.id, reason)
+		}
+		return fmt.Sprintf("[已退出] %s，%s", p.id, reason)
+	}
 	if !done {
 		return fmt.Sprintf("[运行中] %s,已运行 %s", p.id, time.Since(p.startedAt).Round(time.Second))
 	}
@@ -241,7 +263,7 @@ func KillBash(args map[string]any) ToolResult {
 	alreadyDone := p.done
 	p.mu.Unlock()
 
-	if err := p.stop(); err != nil {
+	if err := p.stop("KillBash 主动结束"); err != nil {
 		return ToolResult{Output: fmt.Sprintf("结束 %s 时出错: %v", p.id, err)}
 	}
 

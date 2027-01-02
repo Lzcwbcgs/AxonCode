@@ -44,3 +44,15 @@ func TestCommandJobSurvivesLeaderExit(t *testing.T) {
 	}
 	waitForCommandExit(t, p)
 }
+
+func TestResumeAlreadyRunningCommand(t *testing.T) {
+	cmd := exec.Command("ping.exe", "-n", "20", "127.0.0.1")
+	p, err := startCommand(t.Context(), cmd, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(StopCommands)
+	if err := resumeCommand(uint32(p.cmd.Process.Pid)); err != nil {
+		t.Fatal(err)
+	}
+}

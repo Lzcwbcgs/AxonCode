@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -77,12 +78,17 @@ func (t commandTree) attach(pid uint32) error {
 	if err = windows.AssignProcessToJobObject(t.job, proc); err != nil {
 		return err
 	}
-	// os/exec closes the initial thread handle. Reopen the suspended thread.
+	return resumeCommand(pid)
+}
+
+// os/exec closes the initial thread handle. Reopen the suspended thread.
+func resumeCommand(pid uint32) error {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(snapshot)
+	alreadyRunning := false
 	var entry windows.ThreadEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
@@ -91,18 +97,31 @@ func (t commandTree) attach(pid uint32) error {
 		}
 		thread, e := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
 		if e != nil {
-			return e
+			return fmt.Errorf("打开启动线程 %d 失败: %w", entry.ThreadID, e)
 		}
 		count, e := windows.ResumeThread(thread)
 		windows.CloseHandle(thread)
 		if e != nil {
-			return e
+			return fmt.Errorf("恢复启动线程 %d 失败: %w", entry.ThreadID, e)
 		}
-		if count == 1 {
+		switch count {
+		case 0:
+			// An already-running secondary thread does not prove that
+			// the initial thread has resumed. Finish searching first.
+			alreadyRunning = true
+		case 1:
 			return nil
+		default:
+			return fmt.Errorf("线程 %d 仍被挂起，剩余挂起计数 %d", entry.ThreadID, count-1)
 		}
 	}
-	return err
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return fmt.Errorf("枚举进程 %d 的线程失败: %w", pid, err)
+	}
+	if alreadyRunning {
+		return nil
+	}
+	return fmt.Errorf("未找到进程 %d 的启动线程", pid)
 }
 
 func (t commandTree) kill() error { return windows.TerminateJobObject(t.job, 1) }
