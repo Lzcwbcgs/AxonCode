@@ -41,5 +41,7 @@ func startCommandTree(cmd *exec.Cmd) (commandTree, error) {
 }
 func (t commandTree) kill() error { return killProc(t.cmd) }
 
-// A child may redirect both output streams and outlive the shell.
-func (t commandTree) close() { _ = t.kill() }
+// Wait has reaped the leader and all pipe writers have closed. Unlike a
+// Windows job, a numeric PGID is not an owned handle and may be reused.
+// Only signal the group on an explicit stop while it is still tracked.
+func (t commandTree) close() {}

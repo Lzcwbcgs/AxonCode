@@ -50,37 +50,40 @@ func startCommand(ctx context.Context, cmd *exec.Cmd, explicit bool) (*bgProc, e
 		pr.Close()
 		return nil, err
 	}
-	p := &bgProc{cmd: cmd, tree: tree, startedAt: time.Now(), leaderDone: make(chan struct{}), finished: make(chan struct{})}
+	p := &bgProc{
+		cmd: cmd, tree: tree, startedAt: time.Now(),
+		leaderDone: make(chan struct{}), readerDone: make(chan struct{}), finished: make(chan struct{}),
+	}
 	activeCommands[p] = struct{}{}
 	if explicit {
 		p.register()
 	}
 	success, _ := ctx.Value(commandTurnKey{}).(*atomic.Bool)
 	p.stopCancel = context.AfterFunc(ctx, func() {
-		if !explicit || success == nil || !success.Load() {
-			_ = p.terminate()
+		reason := "本轮已取消"
+		if success != nil && success.Load() {
+			if explicit {
+				return
+			}
+			reason = "本轮结束"
+		} else if ctx.Err() == context.DeadlineExceeded {
+			reason = "任务超时"
 		}
+		_ = p.terminate(reason)
 	})
-	readerDone := make(chan struct{})
-	go func() { _, _ = io.Copy(&p.buf, pr); pr.Close(); close(readerDone) }()
-	go p.reap(readerDone)
+	go func() { _, _ = io.Copy(&p.buf, pr); pr.Close(); close(p.readerDone) }()
+	go p.reap()
 	return p, nil
 }
 
 // backgroundHandoffResult 是"前台命令被切到后台"统一的返回文案(15s 预算到期 / 进程退出但
 // 仍有后台子进程占着输出两种路径共用)。
-func backgroundHandoffResult(id, reason string) ToolResult {
-	return ToolResult{
-		Output: fmt.Sprintf(
-			"%s,已**切到后台**(同一个进程继续运行,没杀重启)。\n"+
-				"句柄 id: %s\n"+
-				"- 后续用 BashOutput(id=%q) 读输出 / 查就绪;\n"+
-				"- 用完用 KillBash(id=%q) 收尾;\n\n"+
-				"提示:下次启动 dev server / watch / daemon 这类常驻进程,**直接传 `run_in_background: true`**\n"+
-				"(无需在命令尾加 `&` / nohup)。",
-			reason, id, id, id),
-		Success: true,
-	}
+func backgroundHandoffResult(id, reason string, seconds int, deadline time.Time) ToolResult {
+	return ToolResult{Success: true, Output: fmt.Sprintf(
+		"%s，已**切到后台**。\n句柄 id: %s\n"+
+			"原超时从命令启动时计算（timeout=%ds，截止 %s）。到期、本轮结束或取消时，命令会自动停止。\n"+
+			"用 BashOutput(id=%q) 查看输出和退出原因，用 KillBash(id=%q) 提前结束。需要跨轮运行的服务请显式传 run_in_background: true。",
+		reason, id, seconds, deadline.Format(time.RFC3339), id, id)}
 }
 
 // RunCommand 执行 shell 命令并返回输出。
@@ -124,7 +127,7 @@ func RunCommandContext(ctx context.Context, args map[string]any) ToolResult {
 		return ToolResult{Output: "启动失败: " + err.Error()}
 	}
 	if explicit {
-		return ToolResult{Output: fmt.Sprintf("已在后台启动 (id: %s)。用 BashOutput 读取输出，用 KillBash 结束。", p.id), Success: true}
+		return ToolResult{Output: fmt.Sprintf("已在后台启动 (id: %s)。服务可能尚未就绪，请稍后用 BashOutput 查看输出或检查服务。闲置进程会占用后台名额（上限 %d 个），用完请用 KillBash 结束。", p.id, maxBackgroundCommands), Success: true}
 	}
 	timeout := toInt(args["timeout"], 60)
 	if timeout <= 0 {
@@ -135,6 +138,7 @@ func RunCommandContext(ctx context.Context, args map[string]any) ToolResult {
 
 func (p *bgProc) waitForeground(ctx context.Context, command string, seconds int) ToolResult {
 	deadline := p.startedAt.Add(time.Duration(seconds) * time.Second)
+	timeoutReason := fmt.Sprintf("命令超时（%ds）", seconds)
 	timeout := time.NewTimer(time.Until(deadline))
 	defer timeout.Stop()
 	handoff := time.NewTimer(autoBackgroundBudget)
@@ -148,10 +152,10 @@ func (p *bgProc) waitForeground(ctx context.Context, command string, seconds int
 	for {
 		select {
 		case <-ctx.Done():
-			_ = p.stop()
+			_ = p.stop("本轮已取消")
 			return ToolResult{Output: p.buf.drain() + "\n" + ctx.Err().Error()}
 		case <-timeout.C:
-			_ = p.stop()
+			_ = p.stop(timeoutReason)
 			return ToolResult{Output: p.buf.drain() + fmt.Sprintf("\n超时(%ds)", seconds)}
 		case <-p.finished:
 			if ctx.Err() != nil {
@@ -171,19 +175,19 @@ func (p *bgProc) waitForeground(ctx context.Context, command string, seconds int
 			}
 			if shuttingDown || ctx.Err() != nil {
 				bgMu.Unlock()
-				_ = p.stop()
+				_ = p.stop("本轮已取消")
 				return ToolResult{Output: context.Canceled.Error()}
 			}
 			if !roomForBackground() {
 				bgMu.Unlock()
-				_ = p.stop()
+				_ = p.stop("后台命令达到上限")
 				return ToolResult{Output: "后台命令达到上限，已停止本次命令"}
 			}
 			p.register()
 			// Handoff changes visibility only. The original timeout and cancellation remain active.
-			p.timeout = time.AfterFunc(time.Until(deadline), func() { _ = p.terminate() })
+			p.timeout = time.AfterFunc(time.Until(deadline), func() { _ = p.terminate(timeoutReason) })
 			bgMu.Unlock()
-			return backgroundHandoffResult(p.id, reason)
+			return backgroundHandoffResult(p.id, reason, seconds, deadline)
 		}
 	}
 }
