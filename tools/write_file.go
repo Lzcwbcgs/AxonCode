@@ -21,7 +21,7 @@ func SetWriteContentLimit(n int) { writeLimit.Store(int64(n)) }
 // WriteContentLimit 返回当前生效的上限。
 func WriteContentLimit() int {
 	if n := writeLimit.Load(); n > 0 {
-		return int(n)
+		return int(min(n, maxFileBytes))
 	}
 	return defaultWriteLimit
 }

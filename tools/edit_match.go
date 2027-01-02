@@ -77,6 +77,9 @@ func exactEditHits(content, search string, all bool) (h editHits) {
 		}
 		start := pos + i
 		h.add(start, start+len(search), all)
+		if all && h.count > maxEditMatches {
+			return
+		}
 		pos = start + 1
 		if all {
 			pos = start + len(search)
@@ -116,6 +119,9 @@ func resolveEditTarget(content, old string, all bool) EditTarget {
 	}
 	if hits.count == 0 || hits.count > 1 && (!all || tolerant) {
 		return EditTarget{Message: hits.failure(content, search, !tolerant)}
+	}
+	if all && hits.count > maxEditMatches {
+		return EditTarget{Message: fmt.Sprintf("替换次数超过 %d 处上限，请缩小匹配范围", maxEditMatches)}
 	}
 	first := hits.edits[0]
 	line := 1 + strings.Count(content[:first.Start], "\n")
