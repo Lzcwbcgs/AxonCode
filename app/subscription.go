@@ -24,6 +24,8 @@ func updateBytes(u Update) int {
 	case agent.CompactedMsg:
 		history = m.History
 		n += len(m.Summary)
+	case agent.PrefixSnapshotMsg:
+		n += len(m.SystemPrompt) + len(m.ToolSpecsJSON)
 	case agent.TokenMsg:
 		n += len(m)
 	case agent.ReasoningTokenMsg:
@@ -45,23 +47,28 @@ func updateBytes(u Update) int {
 // Each adapter drains its own ordered mailbox. An idle renderer cannot stall
 // an approval, another adapter, or the runner's session writes.
 type Subscription struct {
-	service *Service
-	mu      sync.Mutex
-	queue   []Update
-	bytes   int
-	ready   chan struct{}
-	done    chan struct{}
+	service    *Service
+	outputOnly bool
+	mu         sync.Mutex
+	queue      []Update
+	bytes      int
+	ready      chan struct{}
+	done       chan struct{}
 }
 
-func (s *Service) Subscribe() *Subscription {
+func (s *Service) Subscribe() *Subscription { return s.subscribe(false) }
+func (s *Service) subscribe(outputOnly bool) *Subscription {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sub := &Subscription{service: s, ready: make(chan struct{}, 1), done: make(chan struct{})}
+	sub := &Subscription{service: s, outputOnly: outputOnly, ready: make(chan struct{}, 1), done: make(chan struct{})}
 	if s.closed {
 		sub.stop()
 		return sub
 	}
 	s.listeners[sub] = struct{}{}
+	if outputOnly {
+		return sub
+	}
 	sub.push(Update{Kind: "loaded", State: s.snapshot()})
 	if s.waiting != nil {
 		sub.push(*s.waiting)
@@ -85,17 +92,33 @@ func (s *Service) emit(u Update) {
 }
 
 func (sub *Subscription) push(u Update) {
+	// CLI output must not overflow due to full history or tool payloads it never consumes.
+	if sub.outputOnly {
+		switch u.Event.Message.(type) {
+		case agent.TokenMsg, agent.StreamErrMsg, agent.StreamDoneMsg:
+		default:
+			return
+		}
+	}
 	sub.mu.Lock()
 	// Service.mu is held by the publisher. Restore current state and any
 	// pending prompt instead of replaying an arbitrarily old backlog.
 	size := updateBytes(u)
 	if len(sub.queue) >= mailboxLimit || (sub.bytes > 0 && sub.bytes+size > mailboxBytes) {
 		s := sub.service
-		sub.queue = []Update{{Kind: "resync", State: s.snapshot()}, {Kind: "queued", Queue: s.queued()}}
+		st := s.snapshot()
+		// Terminal events are delivered after finishTask has detached the turn.
+		switch u.Event.Message.(type) {
+		case agent.StreamDoneMsg, agent.StreamErrMsg:
+			st.Turn = u.State.Turn
+		}
+		sub.queue = []Update{{Kind: "resync", State: st}}
 		if u.Kind == "started" {
 			// The snapshot already contains the submitted user message.
 			u = Update{Kind: "queued", Queue: s.queued()}
 			size = updateBytes(u)
+		} else if u.Kind != "queued" {
+			sub.queue = append(sub.queue, Update{Kind: "queued", Queue: s.queued()})
 		}
 		if s.waiting != nil && u.Event.RequestID != s.waiting.Event.RequestID {
 			sub.queue = append(sub.queue, *s.waiting)

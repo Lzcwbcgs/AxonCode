@@ -79,6 +79,13 @@ func listen(sub *app.Subscription) tea.Cmd {
 func (m model) project(u app.Update) (tea.Model, tea.Cmd) {
 	switch u.Kind {
 	case "loaded", "resync":
+		if u.Kind == "resync" {
+			m.reviewPending, m.askPending = false, false
+			m.reviewRequestID, m.askRequestID = 0, 0
+			m.compacting, m.compactingFG = u.State.Compacting, u.State.Compacting
+			m.thinking = u.State.Turn != nil
+			m.activeTool = ""
+		}
 		m.syncState(u.State)
 		m.turn = u.State.Turn
 		m.streaming = m.turn != nil

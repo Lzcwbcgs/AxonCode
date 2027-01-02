@@ -21,7 +21,7 @@ func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write fu
 	_, skillCatalog := prepareTools(wd, home, cfg)
 	svc := New(runner.Request{Models: cfg, Mode: agent.AgentMode_Auto, Workspace: wd, SkillCatalog: skillCatalog}, false, false)
 	defer svc.Close()
-	sub := svc.Subscribe()
+	sub := svc.subscribe(true)
 	defer sub.Close()
 	in := Input{Text: prompt}
 	if strings.HasPrefix(prompt, "/goal ") {
