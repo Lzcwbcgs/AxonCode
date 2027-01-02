@@ -41,6 +41,9 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 	if len(items) == 0 {
 		return ToolResult{Output: "错误: edits 必须是非空数组"}
 	}
+	if len(items) > maxBatchEdits {
+		return ToolResult{Output: fmt.Sprintf("批量编辑超过 %d 项上限", maxBatchEdits)}
+	}
 	target, err := confineToWorkspace(path)
 	if err != nil {
 		return ToolResult{Output: err.Error()}
@@ -59,12 +62,23 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	content, crlf := toLF(string(data))
+	raw := string(data)
+	content, crlf := toLF(raw)
+	// Unified diff materializes per-line records in both versions.
+	const maxDiffLines = 256 * 1024
+	if strings.Count(content, "\n") >= maxDiffLines {
+		return ToolResult{Output: "批量差异行数超过上限，请分次使用单项编辑"}
+	}
 	matches := make([]batchMatch, len(items))
+	remaining := maxFileBytes
 	for i, item := range items {
 		pair, _ := item.(map[string]any)
 		old, _ := pair["old_string"].(string)
 		replacement, ok := pair["new_string"].(string)
+		if len(old) > maxFileBytes || len(replacement) > remaining {
+			return ToolResult{Output: errEditSize.Error()}
+		}
+		remaining -= len(replacement)
 		search, _ := toLF(old)
 		replacement, _ = toLF(replacement)
 		if !ok || len(pair) != 2 || search == "" || search == replacement {
@@ -89,12 +103,15 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 		edits[i] = m.Edit
 		fmt.Fprintf(&report, "edits[%d] 原文第 %d 行第 %d 列\n", m.index, m.line, m.column)
 	}
-	updated, err := udiff.Apply(content, edits)
+	updated, err := applyFileEdits(raw, crlf, edits)
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	if updated == content {
+	if updated == raw {
 		return ToolResult{Output: "错误: 整批替换后内容未变"}
+	}
+	if strings.Count(updated, "\n") >= maxDiffLines {
+		return ToolResult{Output: "批量差异行数超过上限，请分次使用单项编辑"}
 	}
 	diff, err := udiff.ToUnifiedDiff(path, path, content, edits, 3)
 	if err != nil {
@@ -106,9 +123,6 @@ func (v *FileVersions) batchUpdate(ctx context.Context, path string, args map[st
 			return ToolResult{Output: err.Error()}
 		}
 		return ToolResult{Success: true, Output: "预览（未写入）\n" + report.String()}
-	}
-	if crlf {
-		updated = applyEditsCRLF(string(data), edits)
 	}
 	if err := v.commit(ctx, path, target, version, updated); err != nil {
 		return ToolResult{Output: fmt.Sprintf("整批写入失败，本批次未提交任何修改 (%s): %v", path, err)}
@@ -143,11 +157,11 @@ func (t fileTarget) snapshot(limit int64) (os.FileInfo, []byte, error) {
 	return info, data, err
 }
 
-var errSnapshotTooLarge = errors.New("文件过大")
+var errSnapshotTooLarge = errors.New("文件过大，超过 10 MiB 上限")
 
 func readSnapshot(r io.Reader, info os.FileInfo, limit int64) ([]byte, error) {
-	if limit < 0 {
-		return io.ReadAll(r)
+	if limit < 0 || limit > maxFileBytes {
+		limit = maxFileBytes
 	}
 	if info.Size() > limit {
 		return nil, errSnapshotTooLarge
@@ -174,30 +188,6 @@ func (t fileTarget) openBatchFile(flags int) (*os.File, os.FileInfo, error) {
 		return nil, nil, err
 	}
 	return f, info, nil
-}
-
-// 将归一化后的边界映射回原始字节，只为替换文本采用 CRLF，保留其他行的换行。
-func applyEditsCRLF(raw string, edits []udiff.Edit) string {
-	pos, normalizedPos := 0, 0
-	advance := func(end int) {
-		for normalizedPos < end {
-			if strings.HasPrefix(raw[pos:], "\r\n") {
-				pos++
-			}
-			pos++
-			normalizedPos++
-		}
-	}
-	var out strings.Builder
-	for _, edit := range edits {
-		from := pos
-		advance(edit.Start)
-		out.WriteString(raw[from:pos])
-		out.WriteString(strings.ReplaceAll(edit.New, "\n", "\r\n"))
-		advance(edit.End)
-	}
-	out.WriteString(raw[pos:])
-	return out.String()
 }
 
 // LocateBatchEditLine 按批量编辑的精确规则定位，歧义或无匹配时不显示行号。

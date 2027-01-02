@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-
-	"github.com/aymanbagabas/go-udiff"
 )
 
 // editLineCache:编辑时(文件还是改前)记下「(path, old_string) → 命中段精确起始行」,
@@ -70,6 +68,9 @@ func (v *FileVersions) editFile(ctx context.Context, args map[string]any) ToolRe
 	if oldStr == newStr {
 		return ToolResult{Output: "错误: new_string 必须与 old_string 不同", Success: false}
 	}
+	if len(oldStr) > maxFileBytes || len(newStr) > maxFileBytes {
+		return ToolResult{Output: errEditSize.Error()}
+	}
 	replaceAll, _ := args["replace_all"].(bool)
 
 	target, err := confineToWorkspace(path)
@@ -85,7 +86,8 @@ func (v *FileVersions) editFile(ctx context.Context, args map[string]any) ToolRe
 		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err)}
 	}
 
-	content, crlf := toLF(string(data))
+	raw := string(data)
+	content, crlf := toLF(raw)
 	replacement, _ := toLF(newStr)
 	match := resolveEditTarget(content, oldStr, replaceAll)
 	if match.Line == 0 {
@@ -94,16 +96,11 @@ func (v *FileVersions) editFile(ctx context.Context, args map[string]any) ToolRe
 	for i := range match.edits {
 		match.edits[i].New = replacement
 	}
-	var out string
-	if crlf {
-		out = applyEditsCRLF(string(data), match.edits)
-	} else {
-		out, err = udiff.Apply(content, match.edits)
-		if err != nil {
-			return ToolResult{Output: err.Error()}
-		}
+	out, err := applyFileEdits(raw, crlf, match.edits)
+	if err != nil {
+		return ToolResult{Output: err.Error()}
 	}
-	if out == string(data) {
+	if out == raw {
 		return ToolResult{Output: "错误: 替换后内容未变，请重新 Read 并检查 new_string"}
 	}
 	if err := v.commit(ctx, path, target, version, out); err != nil {
