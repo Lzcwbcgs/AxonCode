@@ -78,7 +78,7 @@ func listen(sub *app.Subscription) tea.Cmd {
 
 func (m model) project(u app.Update) (tea.Model, tea.Cmd) {
 	switch u.Kind {
-	case "loaded":
+	case "loaded", "resync":
 		m.syncState(u.State)
 		m.turn = u.State.Turn
 		m.streaming = m.turn != nil

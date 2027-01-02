@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 
@@ -37,6 +38,9 @@ func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write fu
 		u, ok := sub.Next()
 		if !ok {
 			return context.Canceled
+		}
+		if u.Kind == "resync" {
+			return errors.New("输出消费过慢，事件队列已溢出")
 		}
 		switch msg := u.Event.Message.(type) {
 		case agent.TokenMsg:

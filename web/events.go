@@ -13,7 +13,10 @@ import (
 // Event 是发往浏览器的统一事件(SSE data 即它的 JSON)。
 // 用扁平结构 + Kind 区分,前端按 kind 取对应字段,省去 JS 端的 union 解包。
 type Event struct {
-	Kind string `json:"kind"`
+	Kind         string `json:"kind"`
+	Streaming    bool   `json:"streaming,omitempty"`
+	DropMessages int    `json:"dropMessages,omitempty"`
+	DropTools    int    `json:"dropTools,omitempty"`
 
 	// 文本类:token / reasoning_token / user_message / error
 	Text string `json:"text,omitempty"`
