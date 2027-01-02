@@ -214,10 +214,24 @@ func (s *Service) start(ctx context.Context, in Input) error {
 	}
 	s.saveTask()
 	s.emit(Update{Kind: "started", Input: in, State: s.snapshot()})
+	var outputs []*Subscription
+	for sub := range s.listeners {
+		if sub.space != nil {
+			outputs = append(outputs, sub)
+		}
+	}
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
+	events:
 		for ev := range t.Events() {
+			if token, ok := ev.Message.(agent.TokenMsg); ok {
+				for _, sub := range outputs {
+					if !sub.waitOutput(ctx, len(token)) && (ctx.Err() != nil || s.ctx.Err() != nil) {
+						continue events
+					}
+				}
+			}
 			s.accept(t, ev)
 		}
 	}()

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"sync"
 
 	"axoncode/agent"
@@ -47,26 +48,27 @@ func updateBytes(u Update) int {
 // Each adapter drains its own ordered mailbox. An idle renderer cannot stall
 // an approval, another adapter, or the runner's session writes.
 type Subscription struct {
-	service    *Service
-	outputOnly bool
-	mu         sync.Mutex
-	queue      []Update
-	bytes      int
-	ready      chan struct{}
-	done       chan struct{}
+	service *Service
+	space   chan struct{}
+	mu      sync.Mutex
+	queue   []Update
+	bytes   int
+	ready   chan struct{}
+	done    chan struct{}
 }
 
 func (s *Service) Subscribe() *Subscription { return s.subscribe(false) }
 func (s *Service) subscribe(outputOnly bool) *Subscription {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sub := &Subscription{service: s, outputOnly: outputOnly, ready: make(chan struct{}, 1), done: make(chan struct{})}
+	sub := &Subscription{service: s, ready: make(chan struct{}, 1), done: make(chan struct{})}
 	if s.closed {
 		sub.stop()
 		return sub
 	}
 	s.listeners[sub] = struct{}{}
 	if outputOnly {
+		sub.space = make(chan struct{}, 1)
 		return sub
 	}
 	sub.push(Update{Kind: "loaded", State: s.snapshot()})
@@ -91,9 +93,31 @@ func (s *Service) emit(u Update) {
 	}
 }
 
+// An exec service has one producer per turn. Wait before entering Service.mu
+// so a blocked stdout cannot prevent cancellation, shutdown or unsubscribe.
+func (sub *Subscription) waitOutput(ctx context.Context, size int) bool {
+	for {
+		sub.mu.Lock()
+		room := len(sub.queue) < mailboxLimit && (sub.bytes == 0 || sub.bytes+size <= mailboxBytes)
+		sub.mu.Unlock()
+		if room {
+			return true
+		}
+		select {
+		case <-sub.space:
+		case <-sub.done:
+			return false
+		case <-sub.service.ctx.Done():
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 func (sub *Subscription) push(u Update) {
 	// CLI output must not overflow due to full history or tool payloads it never consumes.
-	if sub.outputOnly {
+	if sub.space != nil {
 		switch u.Event.Message.(type) {
 		case agent.TokenMsg, agent.StreamErrMsg, agent.StreamDoneMsg:
 		default:
@@ -104,7 +128,9 @@ func (sub *Subscription) push(u Update) {
 	// Service.mu is held by the publisher. Restore current state and any
 	// pending prompt instead of replaying an arbitrarily old backlog.
 	size := updateBytes(u)
-	if len(sub.queue) >= mailboxLimit || (sub.bytes > 0 && sub.bytes+size > mailboxBytes) {
+	// CLI tokens already waited for capacity. Always allow the terminal
+	// event, even when the last token filled the queue.
+	if sub.space == nil && (len(sub.queue) >= mailboxLimit || (sub.bytes > 0 && sub.bytes+size > mailboxBytes)) {
 		s := sub.service
 		st := s.snapshot()
 		// Terminal events are delivered after finishTask has detached the turn.
@@ -146,6 +172,12 @@ func (sub *Subscription) Next() (Update, bool) {
 			sub.queue[0] = Update{}
 			sub.queue = sub.queue[1:]
 			sub.mu.Unlock()
+			if sub.space != nil {
+				select {
+				case sub.space <- struct{}{}:
+				default:
+				}
+			}
 			return u, true
 		}
 		sub.mu.Unlock()

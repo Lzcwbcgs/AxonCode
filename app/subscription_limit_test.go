@@ -1,10 +1,16 @@
 package app
 
 import (
-	"axoncode/agent"
-	"axoncode/runner"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"axoncode/agent"
+	"axoncode/runner"
 )
 
 func TestMailboxLimitRestoresPending(t *testing.T) {
@@ -33,5 +39,76 @@ func TestOutputSubscriptionFiltersHistory(t *testing.T) {
 	sub.push(Update{Kind: "event", Event: runner.Event{Message: agent.TokenMsg("ok")}})
 	if len(sub.queue) != 1 || sub.queue[0].Event.Message != agent.TokenMsg("ok") {
 		t.Fatal("lost CLI output")
+	}
+}
+
+func TestSlowOutputBackpressure(t *testing.T) {
+	s := New(runner.Request{}, false, false)
+	defer s.Close()
+	sub := s.subscribe(true)
+	defer sub.Close()
+	token := Update{Kind: "event", Event: runner.Event{Message: agent.TokenMsg("x")}}
+	for range mailboxLimit {
+		sub.push(token)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if sub.waitOutput(ctx, 1) {
+		t.Fatal("ignored cancellation while full")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if sub.waitOutput(t.Context(), 1) {
+			sub.push(Update{Kind: "event", Event: runner.Event{Message: agent.TokenMsg("y")}})
+			sub.push(Update{Kind: "event", Event: runner.Event{Message: agent.StreamDoneMsg{}}})
+		}
+	}()
+	if u, _ := sub.Next(); u.Event.Message != agent.TokenMsg("x") {
+		t.Fatal("first token lost")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("producer stalled")
+	}
+	for range mailboxLimit - 1 {
+		if u, _ := sub.Next(); u.Event.Message != agent.TokenMsg("x") {
+			t.Fatal("dropped token")
+		}
+	}
+	if u, _ := sub.Next(); u.Event.Message != agent.TokenMsg("y") {
+		t.Fatal("last token lost")
+	}
+	if u, _ := sub.Next(); u.Event.Message != (agent.StreamDoneMsg{}) {
+		t.Fatal("terminal event lost")
+	}
+}
+
+func TestExecSlowPipe(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	const count = mailboxLimit * 3
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for range count {
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var out strings.Builder
+	err := Execute(ctx, agent.ModelConfig{Flash: agent.ModelEntry{BaseURL: server.URL, Model: "mock"}}, "test", func(s string) {
+		if out.Len() == 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		out.WriteString(s)
+	})
+	if err != nil || out.String() != strings.Repeat("x", count) {
+		t.Fatal(err, out.Len())
 	}
 }
