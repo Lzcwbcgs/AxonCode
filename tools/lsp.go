@@ -89,10 +89,8 @@ func ProbeLSP(out io.Writer, server string, mode SandboxMode) int {
 	}
 	return lsp.Probe(out, server, func(root, exe string, args ...string) *exec.Cmd {
 		// Probe 创建并清理独立临时项目，不改变进程的工作区授权。
-		cmd := lspWorkspaceCommand(mode, newWorkspaceConfig(root), root, exe, args...)
-		setPgid(cmd)
-		return cmd
-	}, killProc)
+		return lspWorkspaceCommand(mode, newWorkspaceConfig(root), root, exe, args...)
+	}, nil)
 }
 
 type noInstallKey struct{}
@@ -117,11 +115,8 @@ func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {
 	if semantic.manager == nil {
 		mode := CurrentSandboxMode()
 		semantic.manager = lsp.New(semantic.root, func(root, exe string, args ...string) *exec.Cmd {
-			cmd := lspCommand(mode, root, exe, args...)
-			setPgid(cmd)
-			return cmd
+			return lspCommand(mode, root, exe, args...)
 		})
-		semantic.manager.KillTree = killProc
 	}
 	m := semantic.manager
 	semantic.Unlock()
@@ -267,11 +262,8 @@ func ManageLSP(ctx context.Context, mode SandboxMode, a lsp.Action) (string, err
 		mode = SandboxNative
 	}
 	m := lsp.New("", func(root, exe string, args ...string) *exec.Cmd {
-		cmd := lspCommand(mode, root, exe, args...)
-		setPgid(cmd)
-		return cmd
+		return lspCommand(mode, root, exe, args...)
 	})
 	defer m.Close()
-	m.KillTree = killProc
 	return m.Apply(ctx, a)
 }

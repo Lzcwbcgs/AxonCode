@@ -84,12 +84,11 @@ func probe(ctx context.Context, w io.Writer, server string, command Command, kil
 	// The deadline includes shutdown and waiting for the actual process exit.
 	lifetime, terminate := context.WithCancel(ctx)
 	defer terminate()
+	c.killTree = kill
 	done := make(chan struct{})
 	stop := context.AfterFunc(lifetime, func() {
 		defer close(done)
-		if kill(cmd) != nil {
-			_ = cmd.Process.Kill()
-		}
+		c.kill()
 	})
 	err = c.initialize(ctx, server)
 	if err == nil {
@@ -111,7 +110,7 @@ func probe(ctx context.Context, w io.Writer, server string, command Command, kil
 	if protocolError {
 		terminate()
 	}
-	waitErr := cmd.Wait()
+	waitErr := c.wait()
 	if !stop() {
 		<-done
 	}

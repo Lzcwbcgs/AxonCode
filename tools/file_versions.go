@@ -131,7 +131,7 @@ func (v *FileVersions) snapshot(path string, target fileTarget, overwrite bool) 
 		limit = prior.info.Size()
 	}
 	data, err := readSnapshot(f, info, limit)
-	if errors.Is(err, errSnapshotTooLarge) {
+	if known && errors.Is(err, errSnapshotTooLarge) {
 		return fileVersion{}, nil, conflict(path)
 	}
 	if err != nil {
@@ -178,6 +178,9 @@ func PinFileReview(ctx context.Context, path string, overwrite bool) (context.Co
 }
 
 func (v *FileVersions) commit(ctx context.Context, path string, target fileTarget, original fileVersion, updated string) error {
+	if len(updated) > maxFileBytes {
+		return errEditSize
+	}
 	defer lockUpdate(target.abs)()
 	if err := ctx.Err(); err != nil {
 		return err

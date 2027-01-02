@@ -549,7 +549,7 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *
 
 	role, selected := models.Selected(modelPinDefault())
 
-	wd, orphaned := w.Root, w.Orphaned
+	wd := w.Root
 	loader, skillCatalog, workflowLoader := w.Skills, w.Catalog, w.Workflows
 	m := model{
 		runtime:           w,
@@ -598,16 +598,6 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *
 
 	// 每次启动的顶部欢迎横幅（像素风 Axon 徽标 + AXON ASCII 艺术字 + 快速开始/会话速览）。
 	m.openWelcomeBanner()
-
-	// 清理掉的孤儿会话如实报一行(只在真删了东西时吭声)。把删掉的 workspace 路径列出来 ——
-	// 删的是不可逆的历史,用户至少要能看见删的是哪些。
-	if len(orphaned) > 0 {
-		paths := make([]string, 0, len(orphaned))
-		for _, o := range orphaned {
-			paths = append(paths, "  · "+o.Workspace)
-		}
-		m.appendChat("System", fmt.Sprintf(T("session.orphan_cleaned"), len(orphaned))+"\n"+strings.Join(paths, "\n"))
-	}
 
 	for _, note := range w.StartupNotes {
 		m.appendChat("System", note)

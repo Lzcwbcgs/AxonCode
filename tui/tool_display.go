@@ -3,7 +3,6 @@ package tui
 import (
 	"axoncode/tools"
 	"encoding/json"
-	"os"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -28,12 +27,7 @@ type toolPreview struct {
 
 func (p *toolPreview) batchContent(path string) string {
 	if path != p.path {
-		p.path, p.snapshot = path, ""
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-			if data, err := os.ReadFile(path); err == nil {
-				p.snapshot = strings.ReplaceAll(string(data), "\r\n", "\n")
-			}
-		}
+		p.path, p.snapshot = path, tools.DisplayBatchFile(path)
 	}
 	return p.snapshot
 }

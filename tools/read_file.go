@@ -54,9 +54,9 @@ func (v *FileVersions) readFile(ctx context.Context, args map[string]any) ToolRe
 	if !info.Mode().IsRegular() {
 		return ToolResult{Output: "目标不是普通文件(管道/设备/符号链接环等),拒绝读取", Success: false}
 	}
-	info, data, err := fileTarget{name: target}.snapshot(10 * 1024 * 1024)
+	info, data, err := fileTarget{name: target}.snapshot(maxFileBytes)
 	if errors.Is(err, errSnapshotTooLarge) {
-		return ToolResult{Output: "文件过大（>10MB）", Success: false}
+		return ToolResult{Output: errSnapshotTooLarge.Error(), Success: false}
 	}
 
 	if err != nil {
@@ -77,21 +77,25 @@ func formatReadOutput(data []byte, args map[string]any) string {
 		offset = 1
 	}
 
-	lines := strings.Split(string(data), "\n")
-	if offset > len(lines) {
+	text := string(data)
+	count := strings.Count(text, "\n") + 1
+	if limit <= 0 || offset > count {
 		return "(空范围)"
 	}
-	end := offset - 1 + limit
-	if end > len(lines) {
-		end = len(lines)
-	}
-
+	end := offset - 1 + min(limit, count-offset+1)
 	var sb strings.Builder
-	for i := offset - 1; i < end; i++ {
-		fmt.Fprintf(&sb, "%6d │ %s\n", i+1, lines[i])
+	i := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		i++
+		if i > end {
+			break
+		}
+		if i >= offset {
+			fmt.Fprintf(&sb, "%6d │ %s\n", i, line)
+		}
 	}
-	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (共 %d 行，已显示 %d-%d)\n", len(lines), offset, end)
+	if end < count {
+		fmt.Fprintf(&sb, "... (共 %d 行，已显示 %d-%d)\n", count, offset, end)
 	}
 	return sb.String()
 }
