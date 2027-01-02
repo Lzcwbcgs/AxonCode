@@ -300,18 +300,16 @@ var Tools = []Tool{
 		Description: "在 shell 中执行命令并返回 stdout/stderr。可指定 cwd 与超时秒数(默认 60)。" +
 			"\nWrite/Update 因目标在 workspace 外被拒时,由用户确认或自行处理,不要自作主张绕过。" +
 			"\n\n**常驻进程**(开发服务器 / watch / daemon,如 npm run dev、vite、python -m http.server、tail -f)" +
-			"不会主动退出 —— 默认(前台)调用会一直阻塞到 timeout 才返回,并把子进程甩成孤儿。" +
-			"启动这类进程时**必须传 `run_in_background: true`**:立即返回一个句柄 id(形如 bash_1),不阻塞。" +
-			"随后用 `BashOutput(id)` 读输出/查是否就绪,用完用 `KillBash(id)` 结束。" +
-			"\n⚠️ **不要用 shell 的 `&` 或 `nohup` 在前台模式里自己后台化**(如 `./server &`):那样救不了," +
-			"Go 仍会等子进程继承的输出管道关闭而卡死到 timeout,还会留孤儿;要后台跑就用 `run_in_background: true`。" +
+			"请传 run_in_background: true，立即返回句柄 id(形如 bash_1)。成功完成本轮后服务可继续运行，工作区关闭时结束。" +
+			"用 BashOutput(id) 读输出，用完用 KillBash(id) 结束。后台最多同时保留 16 个命令。" +
+			"\n前台命令自动转入后台后仍受原超时和本轮生命周期约束，不要用 & 或 nohup 自行后台化。" +
 			"\n前台模式(默认)只用来跑会主动退出的命令:构建 / 单测 / lint / grep / git / ls / 安装依赖 / 一次性脚本。",
 		Parameters: ToolParam{
 			Type: "object",
 			Properties: map[string]PropDef{
 				"command":           {Type: "string", Description: "完整命令行（通过 sh -c 执行）"},
 				"cwd":               {Type: "string", Description: "工作目录（可选）"},
-				"timeout":           {Type: "integer", Description: "超时秒数，默认 60（仅前台模式生效）"},
+				"timeout":           {Type: "integer", Description: "超时秒数，默认 60（含自动转后台，显式后台除外）"},
 				"run_in_background": {Type: "boolean", Description: "true 则后台启动常驻进程,立即返回句柄 id,不阻塞;配合 BashOutput / KillBash 使用"},
 			},
 			Required: []string{"command"},

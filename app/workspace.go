@@ -53,6 +53,7 @@ func initSandbox() (string, error) {
 }
 
 func closeTools() {
+	tools.StopCommands()
 	tools.CloseLSP()
 	tools.StopSandboxContainer()
 	tools.SetMemorySession(nil)

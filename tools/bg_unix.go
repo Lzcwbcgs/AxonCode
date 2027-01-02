@@ -32,3 +32,14 @@ func killProc(cmd *exec.Cmd) error {
 	}
 	return nil
 }
+
+type commandTree struct{ cmd *exec.Cmd }
+
+func startCommandTree(cmd *exec.Cmd) (commandTree, error) {
+	setPgid(cmd)
+	return commandTree{cmd}, cmd.Start()
+}
+func (t commandTree) kill() error { return killProc(t.cmd) }
+
+// A child may redirect both output streams and outlive the shell.
+func (t commandTree) close() { _ = t.kill() }
