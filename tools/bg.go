@@ -22,25 +22,38 @@ const maxBgOutput = 256 * 1024
 
 // lockedBuffer 是并发安全、容量有上限的输出缓冲:子进程 goroutine 写,工具调用读后清空。
 type lockedBuffer struct {
-	mu sync.Mutex
-	b  []byte
+	mu   sync.Mutex
+	b    []byte
+	head int
 }
 
 func (l *lockedBuffer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.b = append(l.b, p...)
-	if len(l.b) > maxBgOutput {
-		l.b = append([]byte(nil), l.b[len(l.b)-maxBgOutput:]...) // 只留尾部,旧的丢弃
+	n := len(p)
+	if n >= maxBgOutput {
+		l.b = append(l.b[:0], p[n-maxBgOutput:]...)
+		l.head = 0
+		return n, nil
 	}
-	return len(p), nil
+	// Grow lazily for short commands. Once full, overwrite the oldest bytes in place.
+	take := min(n, maxBgOutput-len(l.b))
+	l.b = append(l.b, p[:take]...)
+	p = p[take:]
+	if len(p) > 0 {
+		k := copy(l.b[l.head:], p)
+		copy(l.b, p[k:])
+		l.head = (l.head + len(p)) % maxBgOutput
+	}
+	return n, nil
 }
 
 // drain 取走当前全部输出并清空(BashOutput 的增量读语义)。
 func (l *lockedBuffer) drain() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := string(l.b)
+	s := string(l.b[l.head:]) + string(l.b[:l.head])
+	l.head = 0
 	l.b = l.b[:0]
 	return s
 }

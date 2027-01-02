@@ -718,6 +718,7 @@ createApp({
 
     // 用整份快照重置状态(新连接 / 重连)
     applySnapshot(s) {
+      this.viewCount = s.viewCount;
       this.messages = s.messages || [];
       this.plan = s.plan || [];
       this.step = s.step || [];
@@ -926,6 +927,11 @@ createApp({
         case 'sessions':
           this.sessions = ev.sessions || [];
           break;
+        case 'history_replaced':
+          this.messages = ev.messages || [];
+          this.toolCalls = [];
+          this.resetStreamIndices();
+          break;
         case 'session_loaded':
           // 切换 / 新建会话:重置聊天与本轮派生状态。
           this.messages = ev.messages || [];
@@ -934,13 +940,20 @@ createApp({
           this.toolCalls = [];
           this.usage = null;
           this.clearPendingRequests();
-          this.streaming = false;
+          this.streaming = !!ev.streaming;
           this.resetStreamIndices();
           this.queued = [];
           // 复位状态行,避免残留上一会话的"完成 · 用时"
           this.status = 'idle';
           this.turnElapsed = 0;
           break;
+      }
+      if (ev.dropTools) this.toolCalls.splice(0, ev.dropTools);
+      const drop = Math.max(ev.dropMessages || 0, this.viewCount ? this.messages.length - this.viewCount : 0);
+      if (drop > 0) {
+        this.messages.splice(0, drop);
+        this.openIdx = Math.max(-1, this.openIdx - drop);
+        this.openThinkingIdx = Math.max(-1, this.openThinkingIdx - drop);
       }
       this.scrollDown();
     },

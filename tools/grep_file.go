@@ -2,7 +2,9 @@ package tools
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,7 +17,11 @@ import (
 //	pattern (string) 正则表达式
 //	path    (string) 搜索目录或文件（默认当前目录）
 //	glob    (string) 文件名模式（如 "*.go"），可选
-func GrepFile(args map[string]any) ToolResult {
+func GrepFile(args map[string]any) ToolResult { return grepFileContext(context.Background(), args) }
+func grepFileContext(ctx context.Context, args map[string]any) ToolResult {
+	if ctx.Err() != nil {
+		return ToolResult{Output: ctx.Err().Error()}
+	}
 	pattern, _ := args["pattern"].(string)
 	if pattern == "" {
 		return ToolResult{Output: "错误: pattern 参数为空", Success: false}
@@ -40,66 +46,65 @@ func GrepFile(args map[string]any) ToolResult {
 	maxResults := 200
 	count := 0
 
-	process := func(p string) bool {
-		f, err := os.Open(p)
-		if err != nil {
-			return true
+	remaining := int64(maxScanBytes)
+	buf := make([]byte, 64<<10)
+	truncated := false
+	err = scanFiles(ctx, absRoot, func(p string, info os.FileInfo) error {
+		if p != absRoot && glob != "" {
+			if ok, _ := filepath.Match(glob, info.Name()); !ok {
+				return nil
+			}
+		}
+		if remaining <= 0 {
+			return errScanLimit
+		}
+		openPath := p
+		if p == absRoot {
+			// O_NOFOLLOW still protects the final open of the resolved file.
+			resolved, e := filepath.EvalSymlinks(p)
+			if e != nil {
+				return e
+			}
+			openPath = resolved
+		}
+		f, e := os.OpenFile(openPath, os.O_RDONLY|batchOpenFlags, 0)
+		if e != nil {
+			return nil
 		}
 		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		lineNo := 0
-		for sc.Scan() {
-			lineNo++
-			line := sc.Text()
-			if re.MatchString(line) {
-				if count >= maxResults {
-					fmt.Fprintln(&sb, "... 结果被截断")
-					return false
-				}
-				fmt.Fprintf(&sb, "%s:%d:%s\n", p, lineNo, line)
-				count++
-			}
-		}
-		return true
-	}
-
-	info, err := os.Stat(absRoot)
-	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("路径不存在: %v", err), Success: false}
-	}
-	if !info.IsDir() {
-		process(absRoot)
-	} else {
-		walkErr := filepath.Walk(absRoot, func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-			name := info.Name()
-			if info.IsDir() && (name == ".git" || name == "node_modules" || name == "vendor") {
-				return filepath.SkipDir
-			}
-			if info.IsDir() {
-				return nil
-			}
-			if glob != "" {
-				ok, _ := filepath.Match(glob, name)
-				if !ok {
-					return nil
-				}
-			}
-			if !process(p) {
-				return filepath.SkipAll
-			}
+		if opened, e := f.Stat(); e != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 			return nil
-		})
-		if walkErr != nil && walkErr != filepath.SkipAll {
-			return ToolResult{Output: fmt.Sprintf("遍历失败: %v", walkErr), Success: false}
 		}
+		input := &io.LimitedReader{R: f, N: remaining}
+		sc := bufio.NewScanner(input)
+		sc.Buffer(buf, 1<<20)
+		for lineNo := 1; sc.Scan(); lineNo++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !re.Match(sc.Bytes()) {
+				continue
+			}
+			if count >= maxResults || sb.Len()+len(sc.Bytes())+len(p)+16 > maxScanOutput {
+				return errScanLimit
+			}
+			fmt.Fprintf(&sb, "%s:%d:%s\n", p, lineNo, sc.Bytes())
+			count++
+		}
+		if sc.Err() != nil {
+			truncated = true
+		}
+		remaining = input.N
+		if remaining == 0 {
+			return errScanLimit
+		}
+		return nil
+	})
+	if count == 0 && err == nil && !truncated {
+		sb.WriteString("无匹配")
 	}
-
-	if count == 0 {
-		return ToolResult{Output: "无匹配", Success: true}
+	if truncated {
+		sb.WriteString("\n... 部分文件读取失败或单行超过 1 MiB，结果不完整")
 	}
-	return ToolResult{Output: sb.String(), Success: true}
+	return scanResult(ctx, &sb, err)
 }

@@ -242,6 +242,8 @@ func (v *FileVersions) commit(ctx context.Context, path string, target fileTarge
 	}
 	// The write is already committed. Cancellation can only suppress the new baseline.
 	_ = v.record(ctx, path, target.abs, fingerprint(written, []byte(updated)))
-	CodeGraphInvalidate()
+	if cgIndex != nil {
+		cgIndex.InvalidateFile(target.abs)
+	}
 	return nil
 }

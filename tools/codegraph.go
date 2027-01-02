@@ -30,13 +30,6 @@ func SetCodeGraphRoot(root string) {
 	cgIndex.Prewarm()
 }
 
-// CodeGraphInvalidate 让图谱缓存失效,下次查询重建。Write/Update 改了文件后调用。
-func CodeGraphInvalidate() {
-	if cgIndex != nil {
-		cgIndex.Invalidate()
-	}
-}
-
 // CodeGraphStatus 返回图谱状态标识串(idle/loading/ready/stale),供状态栏渲染。
 func CodeGraphStatus() string {
 	if cgIndex == nil {

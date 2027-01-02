@@ -54,6 +54,7 @@ type Manager struct {
 	// last_tools)都在这里读写。默认对话 = rootDir 本身(零迁移,老数据原地不动);
 	// /new 出来的新对话 = rootDir/conversations/{id}。jsonl 与 meta.json 始终在 rootDir(workspace 级)。
 	convDir string
+	journal *historyJournal
 }
 
 // PinConversation captures the current storage target before handing it to a worker.
@@ -163,7 +164,7 @@ func New(workspace string) (*Manager, error) {
 		return nil, fmt.Errorf("mkdir session: %w", err)
 	}
 
-	m := &Manager{workspace: abs, sessionID: sid, rootDir: root}
+	m := &Manager{journal: new(historyJournal), workspace: abs, sessionID: sid, rootDir: root}
 	_, m.convDir = m.currentConversation()
 	m.touchMeta()
 	return m, nil
@@ -409,6 +410,17 @@ func (m *Manager) LoadSummary() string {
 // 文件头带 4 字节魔数 DXP1,用于版本校验。
 func (m *Manager) SaveGob(filename string, v any) error {
 	path := filepath.Join(m.convDir, filename)
+	if filename == historyGob {
+		lock, err := lockHistory(path)
+		if err != nil {
+			return err
+		}
+		defer lock.Unlock()
+	}
+	return saveGobFile(path, v)
+}
+
+func saveGobFile(path string, v any) error {
 	tmpPath := path + ".tmp"
 	f, err := os.Create(tmpPath)
 	if err != nil {
@@ -451,7 +463,21 @@ func (m *Manager) LoadGob(filename string, v any) error {
 	if string(magic) != gobMagic {
 		return fmt.Errorf("invalid history magic: %x", magic)
 	}
-	return gob.NewDecoder(f).Decode(v)
+	r := bufio.NewReader(f)
+	if err := gob.NewDecoder(r).Decode(v); err != nil || filename != historyGob {
+		return err
+	}
+	err = replayHistory(r, v)
+	if err == errJournalTail {
+		// A subsequent save must replace the damaged suffix, never append past it.
+		if j := m.journal; j != nil {
+			j.Lock()
+			j.file = nil
+			j.Unlock()
+		}
+		return nil
+	}
+	return err
 }
 
 // todayPath 当天文件路径。按本地时区命名,方便人类浏览。
