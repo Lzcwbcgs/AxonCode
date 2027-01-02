@@ -1,13 +1,17 @@
 package tools
 
 import (
+	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
 
-func ListDir(args map[string]any) ToolResult {
+func ListDir(args map[string]any) ToolResult { return listDirContext(context.Background(), args) }
+func listDirContext(ctx context.Context, args map[string]any) ToolResult {
+	if ctx.Err() != nil {
+		return ToolResult{Output: ctx.Err().Error()}
+	}
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: 无可用的工作区目录", Success: false}
@@ -17,13 +21,19 @@ func ListDir(args map[string]any) ToolResult {
 		return ToolResult{Output: fmt.Sprintf("路径错误: %v", err), Success: false}
 	}
 
-	entries, err := os.ReadDir(absPath)
+	entries, err := new(scanBudget).readDir(ctx, absPath)
 	if err != nil {
 		return ToolResult{Output: fmt.Sprintf("读取目录失败: %v", err), Success: false}
 	}
 
 	var sb strings.Builder
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return ToolResult{Output: ctx.Err().Error()}
+		}
+		if sb.Len() > maxScanOutput {
+			break
+		}
 		if strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
@@ -40,5 +50,5 @@ func ListDir(args map[string]any) ToolResult {
 	if sb.Len() == 0 {
 		return ToolResult{Output: "目录为空", Success: true}
 	}
-	return ToolResult{Output: sb.String(), Success: true}
+	return scanResult(ctx, &sb, nil)
 }

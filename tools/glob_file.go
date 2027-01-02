@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +15,11 @@ import (
 //
 //	pattern (string) 匹配模式，如 "**/*.go"
 //	path    (string) 搜索根目录（可选，默认当前目录）
-func GlobFile(args map[string]any) ToolResult {
+func GlobFile(args map[string]any) ToolResult { return globFileContext(context.Background(), args) }
+func globFileContext(ctx context.Context, args map[string]any) ToolResult {
+	if ctx.Err() != nil {
+		return ToolResult{Output: ctx.Err().Error()}
+	}
 	pattern, _ := args["pattern"].(string)
 	if pattern == "" {
 		return ToolResult{Output: "错误: pattern 参数为空", Success: false}
@@ -32,44 +37,44 @@ func GlobFile(args map[string]any) ToolResult {
 		path string
 		mod  int64
 	}
+	const limit = 200
 	var matches []match
-
-	walkErr := filepath.Walk(absRoot, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		name := info.Name()
-		if info.IsDir() && (name == ".git" || name == "node_modules" || name == "vendor") {
-			return filepath.SkipDir
-		}
-		if info.IsDir() {
-			return nil
-		}
+	total := 0
+	order := func() {
+		sort.Slice(matches, func(i, j int) bool {
+			if matches[i].mod == matches[j].mod {
+				return matches[i].path < matches[j].path
+			}
+			return matches[i].mod > matches[j].mod
+		})
+	}
+	err = scanFiles(ctx, absRoot, func(p string, info os.FileInfo) error {
 		rel, _ := filepath.Rel(absRoot, p)
 		if globMatch(pattern, rel) {
-			matches = append(matches, match{p, info.ModTime().Unix()})
+			total++
+			matches = append(matches, match{p, info.ModTime().UnixNano()})
+			if len(matches) == 2*limit {
+				order()
+				matches = matches[:limit]
+			}
 		}
 		return nil
 	})
-	if walkErr != nil {
-		return ToolResult{Output: fmt.Sprintf("遍历失败: %v", walkErr), Success: false}
-	}
-
-	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
-
-	if len(matches) == 0 {
-		return ToolResult{Output: "无匹配", Success: true}
-	}
+	order()
 	var sb strings.Builder
-	limit := 200
-	for i, m := range matches {
-		if i >= limit {
-			fmt.Fprintf(&sb, "... 还有 %d 个结果被截断\n", len(matches)-limit)
+	for _, m := range matches[:min(limit, len(matches))] {
+		fmt.Fprintln(&sb, m.path)
+		if sb.Len() >= maxScanOutput {
 			break
 		}
-		fmt.Fprintln(&sb, m.path)
 	}
-	return ToolResult{Output: sb.String(), Success: true}
+	if total > limit {
+		fmt.Fprintf(&sb, "... 还有 %d 个结果被截断\n", total-limit)
+	}
+	if total == 0 && err == nil {
+		sb.WriteString("无匹配")
+	}
+	return scanResult(ctx, &sb, err)
 }
 
 // globMatch 支持 ** 递归通配的 glob 匹配。
@@ -96,27 +101,30 @@ func matchDoubleStar(pattern, name string) bool {
 }
 
 func matchSegments(pp, np []string) bool {
-	for len(pp) > 0 {
-		if pp[0] == "**" {
-			if len(pp) == 1 {
-				return true
+	// Backtrack only to the most recent **, avoiding exponential recursion.
+	star, retry := -1, 0
+	i, j := 0, 0
+	for j < len(np) {
+		if i < len(pp) {
+			if pp[i] == "**" {
+				star, retry = i, j
+				i++
+				continue
 			}
-			for i := 0; i <= len(np); i++ {
-				if matchSegments(pp[1:], np[i:]) {
-					return true
-				}
+			if ok, _ := filepath.Match(pp[i], np[j]); ok {
+				i++
+				j++
+				continue
 			}
+		}
+		if star < 0 {
 			return false
 		}
-		if len(np) == 0 {
-			return false
-		}
-		ok, _ := filepath.Match(pp[0], np[0])
-		if !ok {
-			return false
-		}
-		pp = pp[1:]
-		np = np[1:]
+		retry++
+		i, j = star+1, retry
 	}
-	return len(np) == 0
+	for i < len(pp) && pp[i] == "**" {
+		i++
+	}
+	return i == len(pp)
 }
