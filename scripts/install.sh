@@ -8,7 +8,7 @@
 # 默认:从 GitHub Releases 拉取最新预编译二进制到 ~/.local/bin/axoncode,并把 ~/.local/bin
 # 加入 shell PATH。
 #
-# --from-source 走 go build(需本机 Go 1.25+),适合开发者。
+# --from-source 走 go build(需本机 Go 1.26+),适合开发者。
 
 set -euo pipefail
 
@@ -84,7 +84,7 @@ axoncode 一键安装
   $0                          安装最新版到 ~/.local/bin
   $0 --version v0.1.0         指定版本
   $0 --prefix /usr/local      改安装前缀(默认 ~/.local,二进制最终在 \$PREFIX/bin)
-  $0 --from-source            本地 go build(需 Go 1.25+),适合 fork/开发者
+  $0 --from-source            本地 go build(需 Go 1.26+),适合 fork/开发者
 
 环境变量:
   AXONCODE_VERSION=v0.1.0        等同于 --version
