@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,16 +12,48 @@ import (
 // editLineCache:编辑时(文件还是改前)记下「(path, old_string) → 命中段精确起始行」,
 // 供 UI 渲染 diff 行号时直接取——这样不论改前/改后、内容多常见,都有准确行号,
 // 不再依赖渲染时回读当前文件 grep(改后 old_string 没了 / 短串歧义都会丢行号)。
-var editLineCache sync.Map // key: path\x00old_string  → int(1-indexed)
+const editLineCapacity = 1024
 
-func editLineKey(path, old string) string { return path + "\x00" + old }
+type lineKey [sha256.Size]byte
+type lineCache struct {
+	sync.Mutex
+	order [editLineCapacity]lineKey
+	next  int
+	lines map[lineKey]int
+}
 
-// RecordedEditLine 取出某次编辑在文件里的真实起始行(编辑时记的);没有返回 (0,false)。
-func RecordedEditLine(path, old string) (int, bool) {
-	if v, ok := editLineCache.Load(editLineKey(path, old)); ok {
-		return v.(int), true
+var editLineCache lineCache
+
+func editLineKey(path, old string) lineKey {
+	h := sha256.New()
+	h.Write([]byte(path))
+	h.Write([]byte{0})
+	h.Write([]byte(old))
+	var key lineKey
+	h.Sum(key[:0])
+	return key
+}
+func (c *lineCache) Store(key lineKey, line int) {
+	c.Lock()
+	defer c.Unlock()
+	if c.lines == nil {
+		c.lines = make(map[lineKey]int)
 	}
-	return 0, false
+	if _, exists := c.lines[key]; !exists {
+		if len(c.lines) == editLineCapacity {
+			delete(c.lines, c.order[c.next])
+		}
+		c.order[c.next] = key
+		c.next = (c.next + 1) % editLineCapacity
+	}
+	c.lines[key] = line
+}
+func RecordedEditLine(path, old string) (int, bool) {
+	key := editLineKey(path, old)
+	editLineCache.Lock()
+	defer editLineCache.Unlock()
+	line, ok := editLineCache.lines[key]
+	return line, ok
 }
 
 // EditFile 字符串模式替换:

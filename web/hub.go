@@ -2,6 +2,7 @@ package web
 
 import (
 	"strconv"
+	"strings"
 	"sync"
 
 	"axoncode/agent"
@@ -92,6 +93,8 @@ type Hub struct {
 	clients map[chan Event]struct{}
 	snap    Snapshot
 
+	stream        strings.Builder
+	messageBytes  int
 	openAssistant int // 当前正在流式的 assistant 消息下标;-1 表示没有
 	openThinking  int // 当前正在流式的 thinking 消息下标;-1 表示没有
 	toolSeq       int // 工具调用 ID 自增
@@ -214,12 +217,21 @@ func (h *Hub) copySnapshotLocked() Snapshot {
 }
 
 func (h *Hub) resetStreamIndices() {
+	h.stream.Reset()
 	h.openAssistant = -1
 	h.openThinking = -1
 }
 
 // apply 把事件更新到快照,返回(可能被丰富过的)事件用于 fan-out。必须在持锁状态下调用。
 func (h *Hub) apply(ev Event) Event {
+	switch ev.Kind {
+	case "tool_call":
+		ev.Args = viewText(ev.Args)
+	case "tool_result":
+		ev.Output = viewText(ev.Output)
+	case "user_message":
+		ev.Text = viewText(ev.Text)
+	}
 	switch ev.Kind {
 	case "user_message":
 		// 新回合开始:落一条 user 消息,清空上一轮的 plan / 工具列表,重置 assistant 气泡。
@@ -238,21 +250,23 @@ func (h *Hub) apply(ev Event) Event {
 	case "token":
 		h.openThinking = -1 // 正式回复开始,思考段结束
 		if h.openAssistant < 0 {
+			h.stream.Reset()
 			h.snap.Messages = append(h.snap.Messages, Message{Role: "assistant"})
 			h.openAssistant = len(h.snap.Messages) - 1
 		}
-		h.snap.Messages[h.openAssistant].Content += ev.Text
+		h.appendStream(h.openAssistant, &ev)
 
 	case "reasoning_token":
 		// 仅在 showThinking 打开时把思考内联成 role=="thinking" 消息(与 TUI 对称)。
 		// 内联进 Messages 而非单独字段:天然排在随后助手回复之前,且随快照重连不丢。
 		if h.snap.ShowThinking {
 			if h.openThinking < 0 {
+				h.stream.Reset()
 				h.snap.Messages = append(h.snap.Messages, Message{Role: "thinking"})
 				h.openThinking = len(h.snap.Messages) - 1
 				h.openAssistant = -1
 			}
-			h.snap.Messages[h.openThinking].Content += ev.Text
+			h.appendStream(h.openThinking, &ev)
 		}
 
 	case "tool_call":
@@ -420,9 +434,13 @@ func (h *Hub) apply(ev Event) Event {
 	case "sessions":
 		h.snap.Sessions = append([]SessionInfo(nil), ev.Sessions...)
 
+	case "history_replaced":
+		h.snap.Messages = ev.Messages
+		h.snap.ToolCalls = nil
+		h.resetStreamIndices()
 	case "session_loaded":
 		// 切换 / 新建会话:重置聊天与本轮派生状态,载入新会话的消息。
-		h.snap.Messages = append([]Message(nil), ev.Messages...)
+		// loadTail below copies only retained messages.
 		h.snap.Plan = []PlanNode{}
 		h.snap.Step = []PlanNode{}
 		h.snap.ToolCalls = []ToolCallView{}
@@ -430,9 +448,16 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.ReviewPending = nil
 		h.snap.AskQuestions = nil
 		h.snap.AskRequestID = 0
-		h.snap.Streaming = false
+		h.snap.Streaming = ev.Streaming
 		h.snap.Queued = nil
 		h.resetStreamIndices()
+	}
+	switch ev.Kind {
+	case "session_loaded", "history_replaced":
+		h.loadTail(ev.Messages)
+		ev.Messages = append([]Message(nil), h.snap.Messages...)
+	case "tool_call", "tool_result", "user_message", "token", "reasoning_token":
+		h.trimView(&ev)
 	}
 	return ev
 }

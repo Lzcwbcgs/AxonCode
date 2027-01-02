@@ -1,6 +1,46 @@
 package app
 
-import "sync"
+import (
+	"sync"
+
+	"axoncode/agent"
+)
+
+const mailboxLimit = 512
+const mailboxBytes = 8 << 20
+
+func updateBytes(u Update) int {
+	if u.Kind == "resync" {
+		return 0
+	}
+	n := len(u.Text) + len(u.Input.Text)
+	for _, q := range u.Queue {
+		n += len(q)
+	}
+	history := u.State.History
+	switch m := u.Event.Message.(type) {
+	case agent.HistoryUpdateMsg:
+		history = m.History
+	case agent.CompactedMsg:
+		history = m.History
+		n += len(m.Summary)
+	case agent.TokenMsg:
+		n += len(m)
+	case agent.ReasoningTokenMsg:
+		n += len(m)
+	case agent.ToolCallResultMsg:
+		n += len(m.Output)
+	case agent.ToolCallStartMsg:
+		n += len(m.Args)
+	}
+	for _, msg := range history {
+		n += 256 + len(msg.Content) + len(msg.ReasoningContent)
+		for _, tc := range msg.ToolCalls {
+			n += len(tc.Function.Arguments)
+		}
+	}
+	return n
+}
 
 // Each adapter drains its own ordered mailbox. An idle renderer cannot stall
 // an approval, another adapter, or the runner's session writes.
@@ -8,6 +48,7 @@ type Subscription struct {
 	service *Service
 	mu      sync.Mutex
 	queue   []Update
+	bytes   int
 	ready   chan struct{}
 	done    chan struct{}
 }
@@ -45,7 +86,27 @@ func (s *Service) emit(u Update) {
 
 func (sub *Subscription) push(u Update) {
 	sub.mu.Lock()
+	// Service.mu is held by the publisher. Restore current state and any
+	// pending prompt instead of replaying an arbitrarily old backlog.
+	size := updateBytes(u)
+	if len(sub.queue) >= mailboxLimit || (sub.bytes > 0 && sub.bytes+size > mailboxBytes) {
+		s := sub.service
+		sub.queue = []Update{{Kind: "resync", State: s.snapshot()}, {Kind: "queued", Queue: s.queued()}}
+		if u.Kind == "started" {
+			// The snapshot already contains the submitted user message.
+			u = Update{Kind: "queued", Queue: s.queued()}
+			size = updateBytes(u)
+		}
+		if s.waiting != nil && u.Event.RequestID != s.waiting.Event.RequestID {
+			sub.queue = append(sub.queue, *s.waiting)
+		}
+		sub.bytes = 0
+		for _, item := range sub.queue {
+			sub.bytes += updateBytes(item)
+		}
+	}
 	sub.queue = append(sub.queue, u)
+	sub.bytes += size
 	sub.mu.Unlock()
 	select {
 	case sub.ready <- struct{}{}:
@@ -58,6 +119,7 @@ func (sub *Subscription) Next() (Update, bool) {
 		sub.mu.Lock()
 		if len(sub.queue) > 0 {
 			u := sub.queue[0]
+			sub.bytes -= updateBytes(u)
 			sub.queue[0] = Update{}
 			sub.queue = sub.queue[1:]
 			sub.mu.Unlock()

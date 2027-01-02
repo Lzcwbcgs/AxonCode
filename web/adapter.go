@@ -52,15 +52,36 @@ func (srv *Server) Bind(w *app.Workspace) func() {
 	h.Broadcast(Event{Kind: "show_thinking", Text: onOff(app.Settings().ShowThinking)})
 	sub := w.Subscribe()
 	go func() {
+		reclaim := false
 		for {
 			u, ok := sub.Next()
 			if !ok {
 				return
 			}
+			switch m := u.Event.Message.(type) {
+			case agent.ContextReclaimedMsg:
+				reclaim = true
+			case agent.HistoryUpdateMsg:
+				if reclaim {
+					h.replaceHistory(m.History)
+					reclaim = false
+				}
+			case agent.CompactedMsg:
+				if len(m.History) > 0 {
+					h.replaceHistory(m.History)
+				}
+			}
+			if u.Kind == "loaded" || u.Kind == "resync" || u.Kind == "started" {
+				reclaim = false
+			}
 			h.project(u)
 		}
 	}()
 	return sub.Close
+}
+
+func (h *Hub) replaceHistory(history []agent.ChatMessage) {
+	h.Broadcast(Event{Kind: "history_replaced", Messages: messages(history)})
 }
 
 func (h *Hub) project(u app.Update) {
@@ -73,8 +94,8 @@ func (h *Hub) project(u app.Update) {
 		h.ObserveTurn(u.Event)
 	case "queued":
 		h.Broadcast(Event{Kind: "queued", Queued: u.Queue})
-	case "loaded":
-		h.Broadcast(Event{Kind: "session_loaded", Messages: messages(u.State.History)})
+	case "loaded", "resync":
+		h.Broadcast(Event{Kind: "session_loaded", Streaming: u.State.Turn != nil, Messages: messages(u.State.History)})
 		h.Broadcast(Event{Kind: "routing", Text: u.State.Pin})
 		h.Broadcast(Event{Kind: "mode", Text: string(u.State.Mode)})
 		h.Broadcast(Event{Kind: "working_mode", Text: string(u.State.Working)})
@@ -98,6 +119,9 @@ func (h *Hub) project(u app.Update) {
 		h.Broadcast(Event{Kind: "sessions", Sessions: out})
 
 	case "compacted", "compact_failed":
+		if u.Kind == "compacted" || u.State.History != nil {
+			h.replaceHistory(u.State.History)
+		}
 		if u.Text != "" {
 			h.Broadcast(Event{Kind: "notice", Text: u.Text})
 		}

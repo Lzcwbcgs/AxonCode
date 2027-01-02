@@ -259,12 +259,30 @@ func (turn *imageTurn) reserveOCRImage(argsJSON string) (string, error) {
 	if turn.visible.contains(img.Info) {
 		return "", nil
 	}
+	if !turn.canRetain(img) {
+		return "", fmt.Errorf("本轮 OCR 图片缓存已达上限，请在下一轮继续读取")
+	}
 	turn.visible = append(turn.visible, img.Info)
 	if turn.ocr == nil {
 		turn.ocr = make(map[string]*tools.ImageSnapshot)
 	}
 	turn.ocr[img.Path] = img
 	return img.Path, nil
+}
+
+// Do not evict images awaiting injection: the source may already have been removed.
+const ocrSnapshotBytes = 32 << 20
+
+func (turn *imageTurn) canRetain(img *tools.ImageSnapshot) bool {
+	remaining := ocrSnapshotBytes - cap(img.Data)
+	count := 1
+	for path, prior := range turn.ocr {
+		if path != img.Path {
+			remaining -= cap(prior.Data)
+			count++
+		}
+	}
+	return count <= 128 && remaining >= 0
 }
 
 func (turn *imageTurn) ocrMessage(path string) ChatMessage {
