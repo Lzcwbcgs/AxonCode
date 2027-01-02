@@ -61,7 +61,7 @@ func (s *Service) childChanged(id uint64, status string) {
 			continue
 		}
 		s.state.Children[i].Status = status
-		s.saveTask()
+		s.saveProgress()
 		s.notice(fmt.Sprintf("子代理 #%d (%s) %s", id, c.Node, status))
 		return
 	}

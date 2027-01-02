@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"axoncode/agent"
 	"axoncode/session"
@@ -12,6 +13,8 @@ import (
 const historyFile = "history.gob"
 
 type turnStore struct {
+	latestUsage     *agent.UsageInfo
+	lastUsageSave   time.Time
 	session         *session.Manager
 	history         []agent.ChatMessage
 	userText        string
@@ -55,8 +58,18 @@ func (s *turnStore) apply(event agent.Event) {
 	case agent.PrefixSnapshotMsg:
 		s.session.SavePrefixSnapshot(s.prefixSignature, msg.Model, msg.SystemPrompt, msg.ToolSpecsJSON)
 	case agent.UsageMsg:
-		u := msg.Usage
+		s.latestUsage = &msg.Usage
+		if time.Since(s.lastUsageSave) >= 5*time.Second {
+			s.flushUsage()
+		}
+	}
+}
+
+func (s *turnStore) flushUsage() {
+	if u := s.latestUsage; u != nil {
 		s.session.SaveUsage(u.PromptTokens, u.CompletionTokens, u.PromptCacheHitTokens, u.PromptCacheMissTokens)
+		s.latestUsage = nil
+		s.lastUsageSave = time.Now()
 	}
 }
 

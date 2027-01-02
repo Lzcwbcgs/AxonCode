@@ -701,7 +701,8 @@ func StartStream(
 		toolSpecs := buildToolSpecs(mode)
 		// 工具定义 JSON 的 token 数,本轮不变(toolSpecs 只在这里建一次)。算一次复用:reclaim
 		// 给 UI 的估算要含它,口径才与真实 prompt_tokens / 压缩的 EstimatePromptTokens 对齐。
-		toolSpecsTokens := EstTokens(MarshalToolSpecs(toolSpecs))
+		toolSpecsJSON := MarshalToolSpecs(toolSpecs)
+		toolSpecsTokens := EstTokens(toolSpecsJSON)
 
 		// 发出本轮"实际发送"的前缀快照(system 文本 + tool specs JSON),供 TUI 持久化:
 		// 重启变化检测 + 缓存友好压缩复刻旧前缀。tool specs 随 mode/role 变,故必须存实际值。
@@ -710,7 +711,7 @@ func StartStream(
 			if len(convo) > 0 && convo[0].Role == "system" {
 				sysContent = convo[0].Content
 			}
-			ch <- PrefixSnapshotMsg{Model: currentEntry.Model, SystemPrompt: sysContent, ToolSpecsJSON: MarshalToolSpecs(toolSpecs)}
+			ch <- PrefixSnapshotMsg{Model: currentEntry.Model, SystemPrompt: sysContent, ToolSpecsJSON: toolSpecsJSON}
 		}
 
 		// 完成度门禁状态:lastTodo = 最近一次 Todo 快照(判断是否还有未完成项);
@@ -776,7 +777,7 @@ func StartStream(
 				len(convo) > 0 && convo[0].Role == "system" {
 				hist := convo[1:]
 				ch <- CompactingMsg{} // 先亮状态行:下面这行最长会卡 10 分钟,期间不吐任何 token
-				sum, cutIdx, turns, cerr := RunCompressionContext(ctx, convo[0].Content, MarshalToolSpecs(toolSpecs), hist, currentEntry, ctxWin)
+				sum, cutIdx, turns, cerr := RunCompressionContext(ctx, convo[0].Content, toolSpecsJSON, hist, currentEntry, ctxWin)
 				if cerr != nil {
 					// 按失败类型分流:轮数不足是本轮结构性不可恢复(轮数恒定,重试注定再失败)→ 永久关,
 					// 不刷屏;瞬时失败(超时/网络)→ 冷却 compactRetryCooldown 圈后重试(见状态变量注释)。

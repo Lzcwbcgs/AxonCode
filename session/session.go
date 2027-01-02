@@ -55,6 +55,7 @@ type Manager struct {
 	// /new 出来的新对话 = rootDir/conversations/{id}。jsonl 与 meta.json 始终在 rootDir(workspace 级)。
 	convDir string
 	journal *historyJournal
+	writes  *writeCache
 }
 
 // PinConversation captures the current storage target before handing it to a worker.
@@ -164,7 +165,7 @@ func New(workspace string) (*Manager, error) {
 		return nil, fmt.Errorf("mkdir session: %w", err)
 	}
 
-	m := &Manager{journal: new(historyJournal), workspace: abs, sessionID: sid, rootDir: root}
+	m := &Manager{journal: new(historyJournal), writes: new(writeCache), workspace: abs, sessionID: sid, rootDir: root}
 	_, m.convDir = m.currentConversation()
 	m.touchMeta()
 	return m, nil
@@ -288,22 +289,19 @@ func (m *Manager) setShadowCut(cut int) {
 func (m *Manager) updateState(fn func(*stateFile)) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
-	path := filepath.Join(m.convDir, "state.json")
-	var s stateFile
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &s)
-	}
-	fn(&s)
-	data, _ := json.MarshalIndent(&s, "", "  ")
-	m.writeRaw("state.json", string(data))
+	m.updateStateLocked(fn)
 }
 
-// SavePrefixSnapshot 记录"上次实际发送"的前缀快照:签名进 state.json,system 文本和 tool specs
-// 各进裸文件(避免高频整体重写大 JSON + tool specs 二次转义)。失败静默,不影响主流程。
+// SavePrefixSnapshot preserves last_prompt's timestamp as the last request
+// time used by the shadow checkpoint, even when its bytes are unchanged.
 func (m *Manager) SavePrefixSnapshot(sig, model, systemPrompt, toolSpecsJSON string) {
-	m.writeRaw(lastPromptFile, systemPrompt)
-	m.writeRaw(lastToolsFile, toolSpecsJSON)
-	m.updateState(func(s *stateFile) { s.PrefixSig = sig; s.PrefixModel = model })
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	cache := m.writeCache()
+	if !m.savePrefixFile(lastPromptFile, systemPrompt, &cache.prompt, true) || !m.savePrefixFile(lastToolsFile, toolSpecsJSON, &cache.tools, false) {
+		return
+	}
+	m.updateStateLocked(func(s *stateFile) { s.PrefixSig = sig; s.PrefixModel = model })
 }
 
 // PrefixSnapshotTime 返回前缀快照(last_prompt)最后写入的时间,即"上次请求实际发送"的时刻 ——
@@ -333,11 +331,14 @@ func (m *Manager) LoadPrefixSnapshot() (sig, model, systemPrompt, toolSpecsJSON 
 // 复用 state.json,避免再多一个文件。
 func (m *Manager) SaveUsage(promptTokens, completionTokens, cacheHit, cacheMiss int) {
 	m.updateState(func(s *stateFile) {
-		s.LastUsage = &usageSnapshot{
+		usage := usageSnapshot{
 			PromptTokens:          promptTokens,
 			CompletionTokens:      completionTokens,
 			PromptCacheHitTokens:  cacheHit,
 			PromptCacheMissTokens: cacheMiss,
+		}
+		if s.LastUsage == nil || *s.LastUsage != usage {
+			s.LastUsage = &usage
 		}
 	})
 }

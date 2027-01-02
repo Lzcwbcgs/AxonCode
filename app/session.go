@@ -91,6 +91,9 @@ func (s *Service) change(op, id, title string) error {
 	if mgr == nil {
 		return ErrNoSession
 	}
+	if s.progressTimer != nil {
+		s.saveTask()
+	}
 	if op == "rename" && id == "" {
 		if err := s.ensure(); err != nil {
 			return err

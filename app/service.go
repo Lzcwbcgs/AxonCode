@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"axoncode/agent"
 	"axoncode/runner"
@@ -63,6 +64,7 @@ type Update struct {
 }
 
 type Service struct {
+	progressTimer         *time.Timer
 	children              map[uint64]context.CancelFunc
 	nextChild             uint64
 	current               Input
@@ -123,6 +125,9 @@ func (s *Service) snapshot() State {
 func (s *Service) Active() Turn { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Turn }
 func (s *Service) Close() {
 	s.mu.Lock()
+	if s.progressTimer != nil {
+		s.saveTask()
+	}
 	s.closed = true
 	s.cancel()
 	if s.stopProbe != nil {
@@ -285,15 +290,18 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 		st.Plan = slices.Clone(m.Plans)
 		st.PlanKind = m.Kind
 		st.Phases = slices.Clone(m.Phases)
-		s.saveTask()
+		s.saveProgress()
 	case agent.TaskStatusMsg:
 		for i, p := range st.Plan {
 			if p.ID == m.ID {
+				if p.Status == m.Status && (m.Summary == "" || p.Summary == m.Summary) {
+					continue
+				}
 				st.Plan[i].Status = m.Status
 				if m.Summary != "" {
 					st.Plan[i].Summary = m.Summary
 				}
-				s.saveTask()
+				s.saveProgress()
 			}
 		}
 	case agent.StreamDoneMsg:

@@ -332,3 +332,31 @@ func TestCancelledChildDiscardsQueuedApproval(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageFlushOnError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	m, err := session.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTurnStore(Request{Session: m})
+	for i := 1; i <= 20; i++ {
+		s.apply(agent.UsageMsg{Usage: agent.UsageInfo{PromptTokens: i}})
+	}
+	if u := m.LoadUsage(); u == nil || u.PromptTokens != 1 {
+		t.Fatal(u)
+	}
+	src := make(chan agent.Event, 1)
+	src <- agent.StreamErrMsg{Err: errors.New("ended")}
+	close(src)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := New(Options{})
+	turn := &Turn{ctx: ctx, cancel: cancel, events: make(chan Event, 1)}
+	r.run(turn, s, src)
+	if u := m.LoadUsage(); u == nil || u.PromptTokens != 20 {
+		t.Fatal(u)
+	}
+}

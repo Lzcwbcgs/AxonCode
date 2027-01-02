@@ -205,6 +205,7 @@ func (r *Runner) run(t *Turn, store *turnStore, source <-chan agent.Event) {
 		}
 	}
 
+	store.flushUsage()
 	if store.summaryErr != nil {
 		terminal = agent.StreamErrMsg{Err: store.summaryErr}
 	} else if err := t.ctx.Err(); err != nil {
