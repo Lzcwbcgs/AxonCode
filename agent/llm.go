@@ -217,6 +217,8 @@ type ChatMessage struct {
 	// (历史小、缓存友好)。发请求前由 renderConvoImages 按"当轮模型支不支持视觉"即时渲染:
 	// 支持 → 读成 base64 image_url;不支持 → 路径替回文本走 OCR。gob 持久化(导出字段)。
 	ImagePaths []string `json:"-"`
+	// OCR 自动注入的单张图片只持久化内容摘要，避免同名文件覆盖历史观察。
+	OCRImageHash string `json:"-"`
 	// WorkingMode 记录这条 user 消息**提交当轮所处的工作模式**(只对 user 消息有意义)。
 	// 钉死不变:发请求前由 renderWorkingMode 按**每条消息自己的** mode 确定性渲染后缀,
 	// 切换当前模式不会改写历史消息的后缀 → 历史逐字节稳定、前缀缓存不 miss。空值兜底为默认 kp。
@@ -1129,11 +1131,7 @@ func StartStream(
 			// renderConvoImages 下一轮按当轮模型能力渲染成 base64 / 路径+OCR，切模型也安全）。
 			// 追加在所有 tool 结果之后，让模型下一轮直接看到内联的图（issue #194）。
 			for _, p := range pendingImageInjects {
-				convo = append(convo, ChatMessage{
-					Role:       "user",
-					Content:    "[Image #1]（上一步你请求 OCR 的图片，当前模型支持视觉，已内联在此，请直接识别，勿再调用 OCR。）",
-					ImagePaths: []string{p},
-				})
+				convo = append(convo, images.ocrMessage(p))
 			}
 			ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
 

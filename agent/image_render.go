@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -36,6 +37,8 @@ func (files imageFiles) contains(info os.FileInfo) bool {
 type imageTurn struct {
 	validator tools.ImageValidator
 	visible   imageFiles
+	// Keep validated OCR observations only for this turn, never in persisted history.
+	ocr map[string]*tools.ImageSnapshot
 }
 
 // renderConvoImages 把携带图片(ImagePaths 非空)的消息,按"当轮要跑的模型支不支持视觉"即时渲染成
@@ -55,6 +58,8 @@ func (turn *imageTurn) renderConvoImages(convo []ChatMessage, vision bool) ([]Ch
 			break
 		}
 	}
+	// Release snapshots dropped by context compaction.
+	retained := make(map[string]*tools.ImageSnapshot)
 	out := make([]ChatMessage, len(convo))
 	for i, m := range convo {
 		if len(m.ImagePaths) == 0 {
@@ -66,11 +71,18 @@ func (turn *imageTurn) renderConvoImages(convo []ChatMessage, vision bool) ([]Ch
 		}
 		rendered, err := turn.renderImages(m, vision)
 		out[i] = rendered
-		// An expired historical attachment must not prevent future turns.
-		if err != nil && i == current {
+		// Only a fresh user attachment can block a request. OCR is a tool observation.
+		if err != nil && i == current && m.OCRImageHash == "" {
 			return out, err
 		}
+		if m.OCRImageHash != "" {
+			path := m.ImagePaths[0]
+			if img := turn.ocr[path]; img != nil {
+				retained[path] = img
+			}
+		}
 	}
+	turn.ocr = retained
 	return out, nil
 }
 
@@ -135,7 +147,7 @@ func (turn *imageTurn) renderImages(m ChatMessage, vision bool) (ChatMessage, er
 			return
 		}
 		seen[path] = true
-		img, err := turn.validator.ReadImage(path)
+		img, err := turn.attachment(path, m.OCRImageHash, vision)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("图片 #%d: %w", idx+1, err)
@@ -171,6 +183,9 @@ func (turn *imageTurn) renderImages(m ChatMessage, vision bool) (ChatMessage, er
 		attach(i)
 	}
 	if len(attached) == 0 {
+		if m.OCRImageHash != "" {
+			return ChatMessage{Role: m.Role, Content: "[此前 OCR 请求的图片已不可用]"}, firstErr
+		}
 		return ChatMessage{Role: m.Role, Content: strings.TrimSpace(m.Content + " [图片不可用]")}, firstErr
 	}
 	if !vision {
@@ -245,7 +260,35 @@ func (turn *imageTurn) reserveOCRImage(argsJSON string) (string, error) {
 		return "", nil
 	}
 	turn.visible = append(turn.visible, img.Info)
+	if turn.ocr == nil {
+		turn.ocr = make(map[string]*tools.ImageSnapshot)
+	}
+	turn.ocr[img.Path] = img
 	return img.Path, nil
+}
+
+func (turn *imageTurn) ocrMessage(path string) ChatMessage {
+	img := turn.ocr[path]
+	return ChatMessage{
+		Role:         "user",
+		Content:      "[Image #1]（上一步请求 OCR 的图片。）",
+		ImagePaths:   []string{path},
+		OCRImageHash: hex.EncodeToString(img.SHA256[:]),
+	}
+}
+
+func (turn *imageTurn) attachment(path, hash string, vision bool) (*tools.ImageSnapshot, error) {
+	// Only vision requests can consume the snapshot. OCR needs a live, authorized path.
+	if vision && hash != "" {
+		if img := turn.ocr[path]; img != nil && hex.EncodeToString(img.SHA256[:]) == hash {
+			return img, nil
+		}
+	}
+	img, err := turn.validator.ReadImage(path)
+	if err == nil && hash != "" && hex.EncodeToString(img.SHA256[:]) != hash {
+		return nil, fmt.Errorf("OCR 图片内容已变更")
+	}
+	return img, err
 }
 
 // isImageInputUnsupported 判断错误是否是"该端点/模型不接受图片输入"(发了 base64 才会撞)。

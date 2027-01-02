@@ -34,6 +34,7 @@ type ImageSnapshot struct {
 	Path, MIME string
 	Data       []byte
 	Info       os.FileInfo
+	SHA256     [sha256.Size]byte
 }
 
 // ImageValidator is local to one agent turn. Only successful content checks
@@ -52,15 +53,15 @@ func (v *ImageValidator) ReadImage(path string) (*ImageSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := sha256.Sum256(snap.Data)
-	if _, ok := v.verified[key]; !ok {
+	snap.SHA256 = sha256.Sum256(snap.Data)
+	if _, ok := v.verified[snap.SHA256]; !ok {
 		if _, err := snap.decode(); err != nil {
 			return nil, err
 		}
 		if v.verified == nil {
 			v.verified = make(map[[sha256.Size]byte]struct{})
 		}
-		v.verified[key] = struct{}{}
+		v.verified[snap.SHA256] = struct{}{}
 	}
 	return snap, nil
 }
