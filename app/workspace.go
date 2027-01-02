@@ -27,7 +27,6 @@ type Workspace struct {
 	Skills    *Skills
 	Catalog   string
 	Workflows *workflow.Loader
-	Orphaned  []session.OrphanRemoval
 }
 
 // 在 prepareTools 绑定 CodeGraph 之前恢复沙箱，避免宿主机 LSP 使用上次会话的权限。
@@ -71,7 +70,7 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 		return nil, err
 	}
 	tools.SetMemorySession(sess)
-	orphaned := session.CleanupOrphaned(sess.SessionID())
+	// A missing workspace may have moved or be offline. Opening one session never prunes others.
 	// Skill 加载器:多来源发现(兼容 Claude Code / opencode / cursor / agents 生态)。
 	// workspace 优先于 global,同名覆盖。任一目录不存在不报错。
 	// 用户没建任何 skill 时 catalog 为空,system prompt 不挂"Available Skills"段。
@@ -105,7 +104,7 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 		}
 	}
 	svc := New(runner.Request{Models: models, Workspace: wd, SkillCatalog: skillCatalog, Session: sess}, true, pending)
-	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: &Skills{loader: loader, owner: svc}, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr, Orphaned: orphaned}, nil
+	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: &Skills{loader: loader, owner: svc}, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr}, nil
 }
 
 func (w *Workspace) Close() {
