@@ -182,7 +182,7 @@ func (s *Service) start(ctx context.Context, in Input) error {
 	if req.Session != nil {
 		req.PrefixSignature = PrefixSignature(req.Workspace, req.SkillCatalog)
 		// Save the submitted question even if cancellation precedes the first token.
-		if err := runner.SaveHistory(req.Session, req.History); err != nil {
+		if err := req.SaveSubmittedHistory(); err != nil {
 			return err
 		}
 		if req.Session.ConvTitle() == "" {

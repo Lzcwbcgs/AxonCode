@@ -43,6 +43,7 @@ type Request struct {
 	Session         *session.Manager
 	UserText        string
 	PrefixSignature string
+	historyVersion  *session.HistoryVersion
 }
 
 type Runner struct {

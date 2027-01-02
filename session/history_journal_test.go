@@ -136,3 +136,29 @@ func TestJournalProcesses(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionedAppend(t *testing.T) {
+	m := &Manager{convDir: t.TempDir(), journal: new(historyJournal)}
+	comparisons := 0
+	save := func(h []string, v *HistoryVersion) *HistoryVersion {
+		next, err := SaveHistoryUpdate(m, h, func(s string) string { return s }, func(a, b []string) bool { comparisons++; return slices.Equal(a, b) }, v, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	h := make([]string, 10000)
+	base := save(h, nil)
+	h = append(h, "new")
+	save(h, base)
+	if comparisons != 0 || m.journal.frames != 1 {
+		t.Fatal("append rechecked the prefix")
+	}
+	h[0] = "replacement"
+	h = append(h, "last")
+	save(h, base)
+	var got []string
+	if err := m.LoadGob(historyGob, &got); err != nil || comparisons != 1 || !slices.Equal(h, got) {
+		t.Fatal("stale version accepted", err)
+	}
+}
